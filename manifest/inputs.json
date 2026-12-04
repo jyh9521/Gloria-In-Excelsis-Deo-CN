@@ -1,0 +1,62 @@
+{
+  "game": "Her Knights: Gloria in Excelsis Deo (그녀의 기사단: Gloria in Excelsis Deo)",
+  "platform": "Windows (Win32 x86)",
+  "region": "KR",
+  "build": "v4.0.0 (2005 re-release, Byulbram Creature)",
+  "inputs": [
+    {
+      "role": "cd1_autorun",
+      "path": "V:\\gloriaCD1.exe",
+      "bytes": 551424,
+      "sha256": "5254d222d03bd6c739364882340fce41847618ef263652112a7aac25fc5376ec"
+    },
+    {
+      "role": "cd1_linker",
+      "path": "V:\\linker.exe",
+      "bytes": 305664,
+      "sha256": "84bfd38db0e55d3e63d2b12e8a382b8c0014c2819b9913fc42e109a5fae7f2af"
+    },
+    {
+      "role": "cd1_setup",
+      "path": "V:\\Setup_Gloria.exe",
+      "bytes": 522483997,
+      "sha256": "6c40e2e375276f95e383ae363d93aa2468bb88644dc41ab9d3598fb16d9f9988"
+    },
+    {
+      "role": "cd2_setup",
+      "path": "W:\\Setup_CD2.exe",
+      "bytes": 73883148,
+      "sha256": "6a97da2b8ec6a15b23cc26eb61f65e321708817385af365203bb4ac3b86efac6"
+    },
+    {
+      "role": "cd2_herboys",
+      "path": "W:\\HERBOYS.DAT",
+      "bytes": 442,
+      "sha256": "0fa0fbd3fd12d06e2304f2e9543ede1102675f40258e99c0d8c8f26293e46104"
+    },
+    {
+      "role": "cd3_autorun",
+      "path": "X:\\gloriaCD3.exe",
+      "bytes": 552960,
+      "sha256": "c09ee6644333a97eff5113de7dbe17519f1bbad2d49f103d08f7112eb886b3ba"
+    },
+    {
+      "role": "installed_exe",
+      "path": "hergloria.exe",
+      "bytes": 1428992,
+      "sha256": "13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4f1baf0b4bfaf7f43c8"
+    },
+    {
+      "role": "installed_smsound",
+      "path": "SMSound.dll",
+      "bytes": 304640,
+      "sha256": "7872547192ee74ccafdf394cd7e758cda88b6d6e43e224bce5f2f1e1907bc861"
+    },
+    {
+      "role": "installed_prologue",
+      "path": "data\\prologue.sm",
+      "bytes": 4211,
+      "sha256": "1d049a23fb773382056c31cc8b34f5f89b16fad3e6f32d1e3edf168164ac5e9b"
+    }
+  ]
+}

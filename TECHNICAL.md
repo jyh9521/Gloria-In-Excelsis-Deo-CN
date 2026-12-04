@@ -1,0 +1,78 @@
+# Technical Notes — Gloria in Excelsis Deo (CN)
+
+## Analyzed build
+
+- **Game / Platform / Region / Build**: *Her Knights: Gloria in Excelsis Deo* (`그녀의 기사단: Gloria in Excelsis Deo`), Win32 x86, Korean v4.0.0 (2005 re-release, Byulbram Creature).
+- **Input manifest**: [manifest/inputs.json](manifest/inputs.json)
+- **Primary executable**: `hergloria.exe` (1,428,992 bytes, SHA-256 `13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4f1baf0b4bfaf7f43c8`, Borland Delphi 32-bit PE).
+
+## Resource inventory (initial)
+
+| Resource | Content | Encoding / Format | Scope | Evidence |
+|---|---|---|---|---|
+| `data\*.sm` (285 files) | Story scripts, dialogue (`대사준비`), screen text (`direct hangul ex`, `print hangul`), script logic & variable names | Plain text CP949 (`SMgal` script) | Display strings only (preserve Korean script keywords, variable names, WAV/JPG/script filenames) | `verified` (`prologue.sm` inspected) |
+| `data\B.smi` | Opening AVI (`OPENING.AVI`) subtitles | Plain text CP949 SAMI | Visible cues only | `verified` |
+| `hergloria.exe` | Hardcoded UI strings, error messages, menus | Delphi `AnsiString` literals (CP949) & DFM `.rsrc` | UI & system messages | `verified` |
+| `data\*.dat` (92 files) | 16-bit RGB565 sprites (`ITEM.DAT`, `HERBOYS1/2.DAT`, `SMGAL.DAT`, `FACE.DAT`, etc.) | Custom binary sprite banks | Inspect for UI/image text | `high_confidence_deduction` |
+| `data\*.bmp`, `*.jpg` | Backgrounds, title screens, UI graphics | Standard BMP / JPG | Inspect for image text | `unverified_hypothesis` |
+| `data\*.wav` (1,686 files) | Voices & SFX (installed from CD1 `Setup_Gloria.exe`) | WAV; many filenames are Korean CP949 | Do not translate filenames; fix mojibake extraction under non-Korean Windows | `verified` |
+
+## Verified engine findings
+
+### 1. Installer & CD layout (`verified`)
+- `V:\Setup_Gloria.exe` and `W:\Setup_CD2.exe` are **InstallFactory** (`IFAH`/`IFFH` + raw Deflate) self-extracting archives.
+- CD1 installs `data\*.wav`, `data\OPENING.AVI`, `savedata\`, and `linker.exe` (`2번 CD를 넣어주세요`).
+- CD2 installs `hergloria.exe`, `SMSound.dll`, `linker2.exe` (`3번 CD를 넣어주세요`), and all scripts/maps/sprites.
+- `W:\HERBOYS.DAT` and `W:\RESRC1.MEM`..`RESRC14.MEM` are byte-identical to `X:\`.
+- Running `Setup_Gloria.exe` under Japanese Windows (CP932) corrupts Korean `.wav` filenames on disk (7 files even lose their `.wav` extension because a Shift-JIS lead byte consumes `.`).
+
+### 2. CD check & CD-Audio (`verified`)
+- `0x004788EC` (`FindCDDrive`) scans `'A'`..`'Z'` via `GetDriveTypeA`, returning the first `DRIVE_CDROM` (`5`) drive letter (or `0` if none).
+- `0x0047E279` stores the return value into `g_cdDriveLetter` (`0x00632F18`) and checks `'A'..'Z'` at `0x0047E287..0x0047E28B`. If invalid, it shows `그녀의 기사단 2번 씨디를 넣어주세요.` / `Please insert Her Knights CD-2` and aborts startup.
+- `0x00478A70` (`PlayBGM`) is the only other reference to `0x00632F18`. If `g_cdDriveLetter` is outside `'A'..'Z'`, it safely skips MCI `dtCDAudio` playback without error.
+
+### 3. Modern Windows DirectDraw compatibility (`verified`)
+- `hergloria.exe` calls `IDirectDraw2::SetDisplayMode(w, h, 16, 0, 0)` at `0x00479A13` (errors with `16bit 모드 실패` on failure) and checks `GetPixelFormat` for RGB565 (`0xF800`) or RGB555 (`0x7C00`) at `0x0047A2FE..0x0047A329`.
+- In windowed mode (`[0x0054ADA0] == 0`), `0x0047CE39` checks `GetDeviceCaps(hdc, BITSPIXEL) == 16`, failing with `창모드는 하이컬러 모드에서만 사용가능합니다.` on 32-bit Windows 10/11 desktops.
+- Solution: Custom lightweight 16-bit RGB565 `ddraw.dll` (`src/gloria_ddraw/ddraw_wrapper.cpp`) backed by top-down `BI_BITFIELDS` RGB565 `CreateDIBSection` surfaces with aspect-ratio-preserving `StretchBlt`, resizable window, `Alt+Enter` borderless fullscreen, and `Gloria_MapCursorPos` exported for `GetCursorPos` scaling. Verified in-game (windowed, maximized, and `Alt+Enter` fullscreen).
+- Note on `cnc-ddraw` (discarded): `hergloria.exe` hosts a hidden `TMediaPlayer` child control on its Delphi `TForm`, causing `cnc-ddraw` scaling issues; replaced completely with our self-contained `ddraw.dll`.
+
+### 4. Dual text rendering pipeline & DPI scaling (`verified`)
+- All in-game bitmap-font text passes through exactly two wrappers: `0x0051D00C` (large, size 12) and `0x0051D174` (small, size 8).
+- Both check `[0x0054ADA3]` (custom font flag) and `[0x0054ADB8]` (Korean flag). When `[0x0054ADA3] == 0`, both fall back cleanly to Delphi `TCanvas.TextOut` (`0x0041A8BC`) -> Win32 `gdi32!ExtTextOutA`.
+- On High-DPI Windows displays (125%/150%/200%), Delphi inflates 12pt/8pt font heights to 24–32px, causing overlapping dialogue lines. `Hook_CreateFontIndirectA` normalizes `lfHeight` to 96 DPI and clamps to crisp 14px/12px `NONANTIALIASED_QUALITY` `SimSun` (`GB2312_CHARSET`).
+- Borland Delphi 5 PE sets `OriginalFirstThunk = 0`, so `FirstThunk` holds resolved runtime pointers by `DllMain`; IAT hooks must patch verified exact IAT VAs directly rather than walking `FirstThunk` as name RVAs.
+- Runtime UI dictionary (`data\ui_zh_cn.tsv`) translates `hergloria.exe` Korean strings at GDI measure/draw time without modifying internal keys or risking fixed-buffer overflow.
+
+### 5. Focus-loss termination, Indeo AVI, MCI & CD3 BGM (`verified`)
+- `Opening.avi` uses 1994 Intel Indeo 3.2 (`IV32`), removed from Windows 10/11; `0x00478CEC` (`PlayOpeningAVI`) enters an infinite `TMediaPlayer.GetMode` loop raising `No MCI device open`. Patched to return immediately.
+- `TMediaPlayer.CheckIfOpen` (`0x004663C8`) raises Delphi `SNotOpenErr` (`No MCI device open`) before calling `mciSendCommandA`. Patched at `0x004663CF` (`75 17` -> `EB 17`), alongside `winmm!mciSendCommandA` IAT hook.
+- `FormDeactivate` (`0x0047C1F4`) calls `Application.Terminate()` on focus loss in mode 0; `FormKeyDown` (`0x0047C221`) sets an abort flag on `VK_MENU` (`Alt`). Both patched (`0x0047C1FE`, `0x0047C225`) and verified in-game.
+- CD3 contains 23 Red Book CD-Audio tracks (`Track 02`..`Track 24`, `mode=0xA9`, 2448-byte sectors). `PlayBGM` (`0x00478A70`) is redirected to play local `music\track%02d.mp3` / `.wav` via `mciSendStringW`.
+- `SMSound.dll!mmioOpenA` (IAT RVA `0x0004365C`) is hooked to convert CP949 Korean `.wav` paths to UTF-16 `mmioOpenW`.
+
+## Runtime executable patch record (`version.dll` in-memory, verified before write)
+
+Target: `hergloria.exe` (SHA-256 `13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4f1baf0b4bfaf7f43c8`).
+
+| Patch ID | VA | Expected Bytes | Replacement | Purpose |
+|---|---|---|---|---|
+| `Compat_SkipMciCheckOpen` | `0x004663CF` | `75 17` | `EB 17` | Prevent Delphi `TMediaPlayer` `No MCI device open` exception |
+| `NoCD_DisableDriveScan` | `0x004788EC` | `55 8B EC` | `33 C0 C3` | Return 0 from `FindCDDrive` (true No-CD) |
+| `NoCD_HookLocalPlayBGM` | `0x00478A70` | `53 56 83 C4 E8` | `E9 <rel32>` | Redirect `PlayBGM(track)` to local `music\track%02d` player |
+| `Compat_SkipIndeoAVI` | `0x00478CEC` | `55 8B EC` | `C3 90 90` | Skip unplayable 1994 Indeo 3.2 `Opening.avi` |
+| `NoCD_SkipMciNotify` | `0x00478E6C` | `53 56 8B` | `C3 90 90` | Disable legacy MCI `MediaPlayerNotify` polling |
+| `Compat_NoDeactTerminate` | `0x0047C1FE` | `75 0C` | `EB 0C` | Never call `Application.Terminate()` on `FormDeactivate` |
+| `Compat_NoAltKeyAbort` | `0x0047C225` | `75 10` | `EB 10` | Ignore `VK_MENU` (`Alt`) abort flag in `FormKeyDown` |
+| `NoCD_BypassCD2Check` | `0x0047E28B` | `72 3F` | `EB 3F` | Bypass CD-2 presence check (`jb` -> `jmp`) |
+| `Font_DisableBitmapCfg` | `0x0047E2DA` | `C6 43 03 01` | `C6 43 03 00` | Set `g_config.useCustomFont = 0` |
+| `Font_ForceGDI_Large` | `0x0051D038` | `74 37` | `EB 37` | Always route large text to GDI `TCanvas.TextOut` |
+| `Font_ForceGDI_Small` | `0x0051D1A0` | `74 37` | `EB 37` | Always route small text to GDI `TCanvas.TextOut` |
+
+All 4 sites are verified against expected bytes before any memory write; mismatch aborts patching cleanly. Rollback: delete `version.dll`, `ddraw.dll`, `ddraw.ini`, and restore `data\prologue.sm`.
+
+## Open questions (to verify in-game during PoC)
+- Does `cnc-ddraw` + `version.dll` launch `hergloria.exe` to the title screen and into `prologue.sm` cleanly on the user's Windows 10/11 machine?
+- How do Chinese glyph sizes/wrapping look in `direct hangul ex` and `대사준비` dialogue boxes?
+- Do Korean-named `.wav` files fail to play due to CD1's Shift-JIS extraction, and do we need a CP949->Unicode file extractor + `CreateFileA` hook?
+- Do CD2/CD3 contain Red Book CD-Audio tracks that should be supported via `mciSendCommandA` BGM replacement for full No-CD audio?

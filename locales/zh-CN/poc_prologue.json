@@ -1,0 +1,134 @@
+[
+  {
+    "id": "prologue_001",
+    "role": "dialogue",
+    "source": "선택받은 소녀여..",
+    "target": "被选中的少女啊……"
+  },
+  {
+    "id": "prologue_002",
+    "role": "dialogue",
+    "source": "사랑을 받은 자여..",
+    "target": "蒙受眷爱之人啊……"
+  },
+  {
+    "id": "prologue_003",
+    "role": "dialogue",
+    "source": "당신은.. 당신은 누구죠?",
+    "target": "您……您是谁？"
+  },
+  {
+    "id": "prologue_004",
+    "role": "dialogue",
+    "source": "이제 눈을 뜨라..",
+    "target": "如今，睁开双眼吧……"
+  },
+  {
+    "id": "prologue_005",
+    "role": "dialogue",
+    "source": "오늘부터 너의 새 운명이 시작되리라..",
+    "target": "从今日起，你崭新的命运即将开启……"
+  },
+  {
+    "id": "prologue_006",
+    "role": "dialogue",
+    "source": "새로운 운명이라니.. 무슨..",
+    "target": "崭新的命运……这是什么意思……"
+  },
+  {
+    "id": "prologue_007",
+    "role": "dialogue",
+    "source": "일어나라..",
+    "target": "醒来吧……"
+  },
+  {
+    "id": "prologue_008",
+    "role": "dialogue",
+    "source": "그리고 아무것도.. 두려워 말라..",
+    "target": "并且，无须畏惧任何事物……"
+  },
+  {
+    "id": "prologue_009",
+    "role": "dialogue",
+    "source": "아무것도.. 두려워 말라..",
+    "target": "无须畏惧任何事物……"
+  },
+  {
+    "id": "prologue_010",
+    "role": "dialogue",
+    "source": "꿈이었나....",
+    "target": "原来是梦吗……"
+  },
+  {
+    "id": "prologue_011",
+    "role": "story",
+    "source": "나는 레미앙 드 그레이스폰드..",
+    "target": "我叫蕾米安·德·格雷斯庞德……"
+  },
+  {
+    "id": "prologue_012",
+    "role": "story",
+    "source": "군사대국 카미암의 공주입니다.",
+    "target": "是军事大国卡米安的公主。"
+  },
+  {
+    "id": "prologue_013",
+    "role": "story",
+    "source": "하지만 제겐 왕위 계승권은 없어서..",
+    "target": "不过，我并没有王位继承权……"
+  },
+  {
+    "id": "prologue_014",
+    "role": "story",
+    "source": "대륙 반대편의 이곳 멜-로암에서 유학중이랍니다.",
+    "target": "目前正在大陆另一端的梅尔罗安留学。"
+  },
+  {
+    "id": "prologue_015",
+    "role": "story",
+    "source": "이곳에서의 생활도 3년째..",
+    "target": "在这里的生活也已经进入第三年了……"
+  },
+  {
+    "id": "prologue_016",
+    "role": "story",
+    "source": "카밀리엄에서 정기적으로 오던 전서구도..",
+    "target": "从卡米利姆定期飞来的信鸽……"
+  },
+  {
+    "id": "prologue_017",
+    "role": "story",
+    "source": "끊긴지 몇달 되었네요..",
+    "target": "也已经断绝好几个月了呢……"
+  },
+  {
+    "id": "prologue_018",
+    "role": "story",
+    "source": "언젠가 고국으로 돌아갈 날을 기다리고 있습니다만,",
+    "target": "虽然我一直期盼着终有一天能回到祖国，"
+  },
+  {
+    "id": "prologue_019",
+    "role": "story",
+    "source": "요즘 대륙의 상황도 좋지 않아서,",
+    "target": "但近来大陆局势动荡不安，"
+  },
+  {
+    "id": "prologue_020",
+    "role": "story",
+    "source": "이 곳도 이젠 안전하다고 하긴 힘든 상황이네요..",
+    "target": "恐怕连这里也称不上安全了呢……"
+  },
+  {
+    "id": "prologue_021",
+    "role": "story",
+    "source": "이상한 꿈이었지만..",
+    "target": "虽然刚才做了个奇怪的梦……"
+  },
+  {
+    "id": "prologue_022",
+    "role": "story",
+    "source": "전 변함없이 제 침대에서 홀로 잠을 깨는군요..",
+    "target": "但我依旧只是独自在床上醒来罢了……"
+  }
+]

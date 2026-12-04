@@ -1,0 +1,20 @@
+# Proprietary game inputs and generated payloads (never commit)
+Original Game Files/
+work/
+build/
+dist/
+*.mdf
+*.mds
+*.iso
+*.exe
+*.dll
+*.wav
+*.WAV
+*.avi
+*.AVI
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.pyc
+__pycache__/

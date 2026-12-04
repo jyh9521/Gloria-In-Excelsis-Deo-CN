@@ -1,0 +1,1048 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <mmsystem.h>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#pragma comment(lib, "winmm.lib")
+
+// Forward all 17 version.dll exports natively via the PE export table.
+#pragma comment(linker, "/export:GetFileVersionInfoA=C:\\Windows\\System32\\version.GetFileVersionInfoA,@1")
+#pragma comment(linker, "/export:GetFileVersionInfoByHandle=C:\\Windows\\System32\\version.GetFileVersionInfoByHandle,@2")
+#pragma comment(linker, "/export:GetFileVersionInfoExA=C:\\Windows\\System32\\version.GetFileVersionInfoExA,@3")
+#pragma comment(linker, "/export:GetFileVersionInfoExW=C:\\Windows\\System32\\version.GetFileVersionInfoExW,@4")
+#pragma comment(linker, "/export:GetFileVersionInfoSizeA=C:\\Windows\\System32\\version.GetFileVersionInfoSizeA,@5")
+#pragma comment(linker, "/export:GetFileVersionInfoSizeExA=C:\\Windows\\System32\\version.GetFileVersionInfoSizeExA,@6")
+#pragma comment(linker, "/export:GetFileVersionInfoSizeExW=C:\\Windows\\System32\\version.GetFileVersionInfoSizeExW,@7")
+#pragma comment(linker, "/export:GetFileVersionInfoSizeW=C:\\Windows\\System32\\version.GetFileVersionInfoSizeW,@8")
+#pragma comment(linker, "/export:GetFileVersionInfoW=C:\\Windows\\System32\\version.GetFileVersionInfoW,@9")
+#pragma comment(linker, "/export:VerFindFileA=C:\\Windows\\System32\\version.VerFindFileA,@10")
+#pragma comment(linker, "/export:VerFindFileW=C:\\Windows\\System32\\version.VerFindFileW,@11")
+#pragma comment(linker, "/export:VerInstallFileA=C:\\Windows\\System32\\version.VerInstallFileA,@12")
+#pragma comment(linker, "/export:VerInstallFileW=C:\\Windows\\System32\\version.VerInstallFileW,@13")
+#pragma comment(linker, "/export:VerLanguageNameA=C:\\Windows\\System32\\version.VerLanguageNameA,@14")
+#pragma comment(linker, "/export:VerLanguageNameW=C:\\Windows\\System32\\version.VerLanguageNameW,@15")
+#pragma comment(linker, "/export:VerQueryValueA=C:\\Windows\\System32\\version.VerQueryValueA,@16")
+#pragma comment(linker, "/export:VerQueryValueW=C:\\Windows\\System32\\version.VerQueryValueW,@17")
+
+// ============================================================================
+// Globals & Logger (%TEMP%\gloria_hook.log)
+// ============================================================================
+static FILE* g_log = nullptr;
+static wchar_t g_exeDir[MAX_PATH] = {};
+static std::unordered_map<std::string, std::wstring> g_uiMap;
+static std::unordered_map<std::string, std::wstring> g_uiMapCompact;
+static int g_currentBgmTrack = -1;
+
+static void OpenLog() {
+    char tmpDir[MAX_PATH] = {};
+    DWORD n = GetTempPathA(MAX_PATH, tmpDir);
+    if (n == 0 || n >= MAX_PATH - 32) return;
+    char logPath[MAX_PATH] = {};
+    snprintf(logPath, sizeof(logPath), "%sgloria_hook.log", tmpDir);
+    fopen_s(&g_log, logPath, "w");
+}
+
+static void LogMsg(const char* fmt, ...) {
+    if (!g_log) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_log, fmt, ap);
+    fprintf(g_log, "\n");
+    fflush(g_log);
+    va_end(ap);
+}
+
+// ============================================================================
+// Encoding helpers & UI dictionary (data\ui_zh_cn.tsv: CP949 hex or UTF-8)
+// Format: <UTF-8 Korean source>\t<UTF-8 Chinese target>
+// On load, Korean source is encoded to CP949 bytes as map key, and Chinese
+// target is converted to UTF-16 wstring as map value for O(1) rendering!
+// ============================================================================
+static std::wstring DecodeToWide(UINT cp, const char* s, int len) {
+    if (!s || len <= 0) return {};
+    int wlen = MultiByteToWideChar(cp, 0, s, len, nullptr, 0);
+    if (wlen <= 0) return {};
+    std::wstring buf(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(cp, 0, s, len, &buf[0], wlen);
+    return buf;
+}
+
+static std::string WideToCodePage(UINT cp, const std::wstring& ws) {
+    if (ws.empty()) return {};
+    int mlen = WideCharToMultiByte(cp, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (mlen <= 0) return {};
+    std::string out(static_cast<size_t>(mlen), '\0');
+    WideCharToMultiByte(cp, 0, ws.data(), static_cast<int>(ws.size()), &out[0], mlen, nullptr, nullptr);
+    return out;
+}
+
+static void LoadUiDictionary() {
+    wchar_t path[MAX_PATH] = {};
+    swprintf_s(path, L"%s\\data\\ui_zh_cn.tsv", g_exeDir);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"rb") != 0 || !f) {
+        LogMsg("[INFO] No UI dictionary at data\\ui_zh_cn.tsv");
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 16 * 1024 * 1024) { fclose(f); return; }
+    std::string data(static_cast<size_t>(sz), '\0');
+    fread(&data[0], 1, static_cast<size_t>(sz), f);
+    fclose(f);
+
+    // Strip UTF-8 BOM if present
+    size_t pos = 0;
+    if (data.size() >= 3 && static_cast<unsigned char>(data[0]) == 0xEF &&
+        static_cast<unsigned char>(data[1]) == 0xBB && static_cast<unsigned char>(data[2]) == 0xBF) {
+        pos = 3;
+    }
+
+    size_t count = 0;
+    while (pos < data.size()) {
+        size_t eol = data.find('\n', pos);
+        if (eol == std::string::npos) eol = data.size();
+        size_t lineEnd = eol;
+        if (lineEnd > pos && data[lineEnd - 1] == '\r') --lineEnd;
+        std::string line = data.substr(pos, lineEnd - pos);
+        pos = (eol < data.size()) ? (eol + 1) : data.size();
+
+        if (line.empty() || line[0] == '#') continue;
+        size_t tab = line.find('\t');
+        if (tab == std::string::npos) continue;
+        std::string srcUtf8 = line.substr(0, tab);
+        std::string dstUtf8 = line.substr(tab + 1);
+        if (srcUtf8.empty() || dstUtf8.empty()) continue;
+
+        std::wstring srcW = DecodeToWide(CP_UTF8, srcUtf8.data(), static_cast<int>(srcUtf8.size()));
+        std::wstring dstW = DecodeToWide(CP_UTF8, dstUtf8.data(), static_cast<int>(dstUtf8.size()));
+        std::string srcCp949 = WideToCodePage(949, srcW);
+        if (!srcCp949.empty() && !dstW.empty()) {
+            g_uiMap[srcCp949] = dstW;
+            std::string compact;
+            for (char ch : srcCp949) { if (ch != ' ') compact.push_back(ch); }
+            if (compact.size() >= 4 && g_uiMapCompact.find(compact) == g_uiMapCompact.end()) {
+                g_uiMapCompact[compact] = dstW;
+            }
+            ++count;
+        }
+    }
+    LogMsg("[OK] Loaded %zu UI translations from data\\ui_zh_cn.tsv", count);
+}
+
+static std::string StripSpaces(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char ch : s) {
+        if (ch != ' ') out.push_back(ch);
+    }
+    return out;
+}
+
+static bool LookupUiExactOrTrim(const std::string& key, std::wstring& out) {
+    auto it = g_uiMap.find(key);
+    if (it != g_uiMap.end()) { out = it->second; return true; }
+
+    size_t start = 0;
+    while (start < key.size() && key[start] == ' ') ++start;
+    size_t end = key.size();
+    while (end > start && key[end - 1] == ' ') --end;
+    if (end == start) return false;
+
+    if (end < key.size()) {
+        auto it2 = g_uiMap.find(key.substr(0, end));
+        if (it2 != g_uiMap.end()) { out = it2->second; return true; }
+    }
+    std::string trimmed = key.substr(start, end - start);
+    if (start > 0 || end < key.size()) {
+        auto it3 = g_uiMap.find(trimmed);
+        if (it3 != g_uiMap.end()) {
+            out = it3->second;
+            return true;
+        }
+    }
+    // Space-stripped compact fallback (catches padded labels like "레    벨", "상  태", "그녀의  기사단")
+    std::string compact = StripSpaces(trimmed);
+    if (compact.size() >= 4 && compact != trimmed) {
+        auto it4 = g_uiMapCompact.find(compact);
+        if (it4 != g_uiMapCompact.end()) {
+            out = it4->second;
+            return true;
+        }
+    }
+    return false;
+}
+
+static std::wstring TranslateOrDecode(const char* s, int len) {
+    if (!s || len <= 0) return {};
+    if (!g_uiMap.empty()) {
+        std::string key(s, static_cast<size_t>(len));
+        std::wstring hit;
+        if (LookupUiExactOrTrim(key, hit)) return hit;
+
+        // Numbered list prefix: "1. ..." .. "9. ..." (Save/Load slots!)
+        if (key.size() >= 4 && key[0] >= '0' && key[0] <= '9' && key[1] == '.' && key[2] == ' ') {
+            std::wstring pfx = DecodeToWide(936, key.data(), 3);
+            std::wstring rest = TranslateOrDecode(key.data() + 3, static_cast<int>(key.size() - 3));
+            return pfx + rest;
+        }
+
+        // Bracketed prefix: "[카미암 공주] 레미앙" (Status screen!)
+        if (key.size() >= 4 && key[0] == '[') {
+            size_t rb = key.find(']');
+            if (rb != std::string::npos && rb > 1) {
+                std::wstring inside = TranslateOrDecode(key.data() + 1, static_cast<int>(rb - 1));
+                std::wstring after;
+                if (rb + 1 < key.size()) {
+                    size_t nextPos = rb + 1;
+                    while (nextPos < key.size() && key[nextPos] == ' ') ++nextPos;
+                    std::wstring sp(nextPos - (rb + 1), L' ');
+                    after = sp + TranslateOrDecode(key.data() + nextPos, static_cast<int>(key.size() - nextPos));
+                }
+                return L"[" + inside + L"]" + after;
+            }
+        }
+
+        // Colon key-value: "이름 : 진주목걸이", "성취도 : 4%", "화면모드 : 사용안함", "HP :100/100"
+        size_t colon = key.find(':');
+        if (colon != std::string::npos && colon > 0 && colon + 1 < key.size()) {
+            std::string left = key.substr(0, colon);
+            std::string right = key.substr(colon + 1);
+            std::wstring wLeft;
+            bool leftMatched = LookupUiExactOrTrim(key.substr(0, colon + 1), wLeft);
+            if (!leftMatched) {
+                leftMatched = LookupUiExactOrTrim(left, wLeft);
+                if (leftMatched) wLeft += L" :";
+            }
+            if (leftMatched) {
+                size_t rStart = 0;
+                while (rStart < right.size() && right[rStart] == ' ') ++rStart;
+                std::wstring rSp(rStart, L' ');
+                std::wstring wRight = (rStart < right.size())
+                    ? TranslateOrDecode(right.data() + rStart, static_cast<int>(right.size() - rStart))
+                    : L"";
+                return wLeft + rSp + wRight;
+            }
+        }
+
+        // Dash suffix: "HP :100/100 - 전투 불가 -"
+        size_t dash = key.find(" - ");
+        if (dash != std::string::npos && dash + 3 < key.size()) {
+            std::string tail = key.substr(dash + 1);
+            std::wstring wTail;
+            if (LookupUiExactOrTrim(tail, wTail)) {
+                return DecodeToWide(936, key.data(), static_cast<int>(dash + 1)) + wTail;
+            }
+        }
+
+        // Equipment inventory suffix: "<name>의 소지물품" / "<name> 소지물품" (CP949)
+        static const char kOfItems[] = "\xC0\xC7 \xBC\xD2\xC1\xF6\xB9\xB0\xC7\xB0"; // "의 소지물품" (11 bytes)
+        static const char kSpItems[] = " \xBC\xD2\xC1\xF6\xB9\xB0\xC7\xB0";         // " 소지물품" (9 bytes)
+        if (key.size() > 11 && memcmp(key.data() + key.size() - 11, kOfItems, 11) == 0) {
+            std::wstring owner = TranslateOrDecode(key.data(), static_cast<int>(key.size() - 11));
+            return owner + L"的持有物品";
+        }
+        if (key.size() > 9 && memcmp(key.data() + key.size() - 9, kSpItems, 9) == 0) {
+            std::wstring owner = TranslateOrDecode(key.data(), static_cast<int>(key.size() - 9));
+            return owner + L" 持有物品";
+        }
+
+        // Save/Load slot and tabular multi-space lines: e.g. "멜로암              2026/12/ 3  7:36"
+        size_t dblSp = key.find("  ");
+        if (dblSp != std::string::npos && dblSp > 0) {
+            size_t afterSp = dblSp;
+            while (afterSp < key.size() && key[afterSp] == ' ') ++afterSp;
+            std::wstring leftW = TranslateOrDecode(key.data(), static_cast<int>(dblSp));
+            std::wstring spW(afterSp - dblSp, L' ');
+            std::wstring rightW = (afterSp < key.size())
+                ? TranslateOrDecode(key.data() + afterSp, static_cast<int>(key.size() - afterSp))
+                : L"";
+            return leftW + spW + rightW;
+        }
+
+        // General safety-net: if string contains raw CP949 Hangul (0xB0..0xC8) and wasn't matched as a whole,
+        // split on ASCII punctuation/parens/digits first (e.g. "(이동거리 3)") and try whole-phrase lookup
+        // before per-token lookup (e.g. "접근하면 공격", "공격을 방어", "쥬농 아스페디온").
+        bool hasHangul = false;
+        for (size_t i = 0; i + 1 < key.size(); ++i) {
+            unsigned char b1 = static_cast<unsigned char>(key[i]);
+            unsigned char b2 = static_cast<unsigned char>(key[i + 1]);
+            if (b1 >= 0xB0 && b1 <= 0xC8 && b2 >= 0xA1 && b2 <= 0xFE) {
+                hasHangul = true;
+                break;
+            }
+        }
+        if (hasHangul) {
+            auto isHardDelim = [](unsigned char c) -> bool {
+                if (c >= '0' && c <= '9') return true;
+                switch (c) {
+                case '(': case ')': case '[': case ']': case ':':
+                case ',': case '.': case '/': case '-': case '!':
+                case '?': case '+': case '%': case '\t': case '\r': case '\n':
+                    return true;
+                default:
+                    return false;
+                }
+            };
+            std::wstring out;
+            size_t pos = 0;
+            while (pos < key.size()) {
+                unsigned char ch = static_cast<unsigned char>(key[pos]);
+                if (isHardDelim(ch) || ch == ' ') {
+                    out.push_back(static_cast<wchar_t>(ch));
+                    ++pos;
+                    continue;
+                }
+                size_t end = pos;
+                while (end < key.size() && !isHardDelim(static_cast<unsigned char>(key[end]))) {
+                    ++end;
+                }
+                size_t trimmedEnd = end;
+                while (trimmedEnd > pos && key[trimmedEnd - 1] == ' ') {
+                    --trimmedEnd;
+                }
+                std::string phrase = key.substr(pos, trimmedEnd - pos);
+                std::wstring phraseW;
+                if (LookupUiExactOrTrim(phrase, phraseW)) {
+                    out += phraseW;
+                } else {
+                    size_t tpos = 0;
+                    while (tpos < phrase.size()) {
+                        if (phrase[tpos] == ' ') {
+                            out.push_back(L' ');
+                            ++tpos;
+                        } else {
+                            size_t nextSp = phrase.find(' ', tpos);
+                            if (nextSp == std::string::npos) nextSp = phrase.size();
+                            std::string tok = phrase.substr(tpos, nextSp - tpos);
+                            std::wstring tokW;
+                            if (LookupUiExactOrTrim(tok, tokW)) {
+                                out += tokW;
+                            } else {
+                                out += DecodeToWide(936, tok.data(), static_cast<int>(tok.size()));
+                            }
+                            tpos = nextSp;
+                        }
+                    }
+                }
+                for (size_t k = trimmedEnd; k < end; ++k) {
+                    out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(key[k])));
+                }
+                pos = end;
+            }
+            return out;
+        }
+    }
+    return DecodeToWide(936, s, len);
+}
+
+// ============================================================================
+// Local CD3 BGM Player (replaces MCI CD-Audio at PlayBGM 0x00478A70)
+// ============================================================================
+static void __stdcall HandlePlayBGM(int track) {
+    if (track <= 0) {
+        if (g_currentBgmTrack > 0) {
+            mciSendStringW(L"stop gloria_bgm", nullptr, 0, nullptr);
+            mciSendStringW(L"close gloria_bgm", nullptr, 0, nullptr);
+            g_currentBgmTrack = 0;
+        }
+        return;
+    }
+    if (track == g_currentBgmTrack) return;
+
+    int cdTrack = track + 1; // Original engine maps play CD(N) -> Track N+1
+    wchar_t filePath[MAX_PATH] = {};
+    swprintf_s(filePath, L"%s\\music\\track%02d.mp3", g_exeDir, cdTrack);
+    if (GetFileAttributesW(filePath) == INVALID_FILE_ATTRIBUTES) {
+        swprintf_s(filePath, L"%s\\music\\track%02d.wav", g_exeDir, cdTrack);
+        if (GetFileAttributesW(filePath) == INVALID_FILE_ATTRIBUTES) {
+            return;
+        }
+    }
+
+    mciSendStringW(L"stop gloria_bgm", nullptr, 0, nullptr);
+    mciSendStringW(L"close gloria_bgm", nullptr, 0, nullptr);
+
+    wchar_t cmd[MAX_PATH + 96] = {};
+    swprintf_s(cmd, L"open \"%s\" type mpegvideo alias gloria_bgm", filePath);
+    if (mciSendStringW(cmd, nullptr, 0, nullptr) == 0) {
+        mciSendStringW(L"play gloria_bgm repeat", nullptr, 0, nullptr);
+        g_currentBgmTrack = track;
+    }
+}
+
+static __declspec(naked) void Trampoline_PlayBGM() {
+    __asm {
+        pushad
+        push eax
+        call HandlePlayBGM
+        popad
+        ret
+    }
+}
+
+// ============================================================================
+// Option menu loop hook: stay in Option menu after changing a setting
+// instead of bouncing back to the Main Menu (exit only on ESC / cancel = 0)
+// ============================================================================
+static int   g_lastOptionChoice = 0;
+static DWORD g_optRetAddr       = 0;
+static DWORD g_fnShowMenu       = 0x0051EAE0;
+
+static __declspec(naked) void Trampoline_OptionMenuChoice() {
+    // Replaces `call 0x0051EAE0` at 0x0051FC22 (1 stack arg already pushed by caller!)
+    // MUST preserve ALL callee-saved registers (EBX, ESI, EDI, EBP) because 0x0051FC14 has no prologue!
+    __asm {
+        pop g_optRetAddr
+        call dword ptr [g_fnShowMenu]
+        mov g_lastOptionChoice, eax
+        jmp g_optRetAddr
+    }
+}
+
+static void __stdcall LoopShowOptionMenu() {
+    auto fnShowOpt = reinterpret_cast<void(__cdecl*)()>(0x0051FC14);
+    auto fnSaveOpt = reinterpret_cast<void(__cdecl*)()>(0x0051E87C);
+    do {
+        g_lastOptionChoice = 0;
+        fnShowOpt();
+        if (g_lastOptionChoice >= 1 && g_lastOptionChoice <= 10) {
+            fnSaveOpt();
+        }
+    } while (g_lastOptionChoice >= 1 && g_lastOptionChoice <= 10);
+}
+
+static __declspec(naked) void Trampoline_LoopOptionMenu() {
+    __asm {
+        pushad
+        call LoopShowOptionMenu
+        popad
+        ret
+    }
+}
+
+// ============================================================================
+// Fix original engine bug: saving while in-game dumps live runtime game-mode
+// [0x0054ADB1] = 2 into savedata\Option.set. On next launch, LoadOption() at
+// 0x0052043C loads [0x0054ADB1] = 2 right after the two intro logos, jumping
+// straight into the uninitialized in-game loop (0x0048E6EF / 0x0048BFB0 crash)
+// instead of showing the Main Menu!
+// ============================================================================
+static void __stdcall SafeLoadOption() {
+    auto fnLoadOpt = reinterpret_cast<void(__cdecl*)()>(0x0051E970);
+    fnLoadOpt();
+    *reinterpret_cast<BYTE*>(0x0054ADB1) = 0; // Restore Title / Main Menu mode
+    *reinterpret_cast<BYTE*>(0x0054ADA3) = 0; // Keep GDI Chinese font enabled
+    *reinterpret_cast<BYTE*>(0x0054ADA6) = 1; // Keep No-CD flag enabled
+}
+
+static __declspec(naked) void Trampoline_SafeLoadOption() {
+    __asm {
+        pushad
+        call SafeLoadOption
+        popad
+        ret
+    }
+}
+
+// ============================================================================
+// Center-align all TMenu items (Pause, System, Option, Submenu, Camp menus)
+// Hooks `call 0x0051D00C` inside TMenu item renderer 0x0051D524 (at 0x0051D58B)
+// ============================================================================
+static int   g_menuCenterX = 0;
+static bool  g_inMenuDraw  = false;
+static DWORD g_menuDrawRet = 0;
+static DWORD g_fnDrawLarge = 0x0051D00C;
+
+static void __stdcall SetupMenuCenterFromEbp(DWORD callerEbp) {
+    const BYTE* menu = *reinterpret_cast<const BYTE* const*>(callerEbp - 0x0C);
+    if (menu) {
+        int leftCol  = menu[0];
+        int rightCol = menu[2];
+        if (rightCol > leftCol) {
+            int* pOrigX  = *reinterpret_cast<int**>(0x00541C50);
+            int origX    = pOrigX ? *pOrigX : 0;
+            int barLeft  = leftCol * 8 + 1 + origX;
+            int barWidth = (rightCol - leftCol) * 8 + 6;
+            g_menuCenterX = barLeft + barWidth / 2;
+            g_inMenuDraw  = true;
+        }
+    }
+}
+
+static __declspec(naked) void Trampoline_MenuDrawCentered() {
+    __asm {
+        pop g_menuDrawRet
+        pushad
+        push ebp
+        call SetupMenuCenterFromEbp
+        popad
+        call dword ptr [g_fnDrawLarge]
+        mov g_inMenuDraw, 0
+        jmp g_menuDrawRet
+    }
+}
+
+// ============================================================================
+// Custom SIL OFL 1.1 Open-Source Font + 8-Way 1px Black Outlined Text Hooks
+// ============================================================================
+static bool    g_hasCustomFont = false;
+static wchar_t g_fontPath[MAX_PATH] = {};
+
+static void LoadCustomFont() {
+    if (g_exeDir[0] == L'\0') return;
+    swprintf_s(g_fontPath, L"%s\\data\\gloria_font.ttf", g_exeDir);
+    if (GetFileAttributesW(g_fontPath) != INVALID_FILE_ATTRIBUTES) {
+        int added = AddFontResourceExW(g_fontPath, FR_PRIVATE, nullptr);
+        if (added > 0) {
+            g_hasCustomFont = true;
+            LogMsg("[OK] Loaded private SIL OFL font data\\gloria_font.ttf (%d faces)", added);
+        }
+    }
+}
+
+static HFONT WINAPI Hook_CreateFontIndirectA(const LOGFONTA* lplf) {
+    if (!lplf) return CreateFontIndirectA(lplf);
+    LOGFONTW lfw = {};
+    int h = lplf->lfHeight;
+    HDC screenDc = GetDC(nullptr);
+    int dpiY = screenDc ? GetDeviceCaps(screenDc, LOGPIXELSY) : 96;
+    if (screenDc) ReleaseDC(nullptr, screenDc);
+    if (dpiY > 96 && h != 0) {
+        h = MulDiv(h, 96, dpiY);
+    }
+    // Keep large font at -14px so rose-border narration boxes, bottom dialogue boxes,
+    // and save/load slots never touch or overflow the bottom frame; keep small hover font at -14px for clarity!
+    if (h <= -15) h = -14;
+    else if (h < 0) h = -14;
+    else if (h >= 15) h = 14;
+    else if (h > 0) h = 14;
+
+    lfw.lfHeight         = h;
+    lfw.lfWidth          = 0;
+    lfw.lfEscapement     = lplf->lfEscapement;
+    lfw.lfOrientation    = lplf->lfOrientation;
+    lfw.lfWeight         = lplf->lfWeight;
+    lfw.lfItalic         = lplf->lfItalic;
+    lfw.lfUnderline      = lplf->lfUnderline;
+    lfw.lfStrikeOut      = lplf->lfStrikeOut;
+    lfw.lfCharSet        = GB2312_CHARSET;
+    lfw.lfOutPrecision   = lplf->lfOutPrecision;
+    lfw.lfClipPrecision  = lplf->lfClipPrecision;
+    lfw.lfQuality        = ANTIALIASED_QUALITY;
+    lfw.lfPitchAndFamily = lplf->lfPitchAndFamily;
+    wcsncpy_s(lfw.lfFaceName, LF_FACESIZE,
+        g_hasCustomFont ? L"LXGW WenKai Mono GB Screen" : L"Microsoft YaHei", _TRUNCATE);
+    return CreateFontIndirectW(&lfw);
+}
+
+static std::wstring NormalizeMenuLabel(const std::wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && s[a] == L' ') ++a;
+    while (b > a && s[b - 1] == L' ') --b;
+    std::wstring out;
+    out.reserve(b - a);
+    for (size_t i = a; i < b; ++i) {
+        if (s[i] == L' ' && !out.empty() && out.back() >= 0x4E00 && i + 1 < b && s[i + 1] >= 0x4E00) {
+            continue;
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+static BOOL WINAPI Hook_ExtTextOutA(
+    HDC hdc, int x, int y, UINT options, const RECT* lprect,
+    LPCSTR lpString, UINT c, const INT* lpDx) {
+    if (!lpString || c == 0) {
+        return ExtTextOutW(hdc, x, y, options, lprect, L"", 0, lpDx);
+    }
+    std::wstring w = TranslateOrDecode(lpString, static_cast<int>(c));
+    if (w.empty()) {
+        return ExtTextOutA(hdc, x, y, options, lprect, lpString, c, lpDx);
+    }
+
+    COLORREF origCol = GetTextColor(hdc);
+    int lum = static_cast<int>(GetRValue(origCol)) + static_cast<int>(GetGValue(origCol)) + static_cast<int>(GetBValue(origCol));
+
+    if (g_inMenuDraw) {
+        w = NormalizeMenuLabel(w);
+        SIZE sz = {};
+        if (GetTextExtentPoint32W(hdc, w.data(), static_cast<int>(w.size()), &sz)) {
+            int cx = g_menuCenterX - sz.cx / 2;
+            x = (lum <= 48) ? (cx + 1) : cx;
+        }
+        // Skip original 1-sided black shadow in menus since we draw a crisp 8-way black stroke below
+        if (lum <= 48) return TRUE;
+    }
+
+    // 8-way 1px black outline for all non-dark text (readable even on pure white backgrounds!)
+    if (lum > 48) {
+        int oldBk = SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(0, 0, 0));
+        UINT outlineOpts = options & ~ETO_OPAQUE;
+        for (int oy = -1; oy <= 1; ++oy) {
+            for (int ox = -1; ox <= 1; ++ox) {
+                if (ox != 0 || oy != 0) {
+                    ExtTextOutW(hdc, x + ox, y + oy, outlineOpts, lprect, w.data(), static_cast<UINT>(w.size()), nullptr);
+                }
+            }
+        }
+        SetTextColor(hdc, origCol);
+        SetBkMode(hdc, oldBk);
+    }
+    return ExtTextOutW(hdc, x, y, options, lprect, w.data(), static_cast<UINT>(w.size()), lpDx);
+}
+
+static BOOL WINAPI Hook_GetTextExtentPoint32A(HDC hdc, LPCSTR lpString, int c, LPSIZE psizl) {
+    if (!lpString || c <= 0) {
+        return GetTextExtentPoint32W(hdc, L"", 0, psizl);
+    }
+    std::wstring w = TranslateOrDecode(lpString, c);
+    if (w.empty()) {
+        return GetTextExtentPoint32A(hdc, lpString, c, psizl);
+    }
+    return GetTextExtentPoint32W(hdc, w.data(), static_cast<int>(w.size()), psizl);
+}
+
+static BOOL WINAPI Hook_GetTextExtentPointA(HDC hdc, LPCSTR lpString, int c, LPSIZE psizl) {
+    return Hook_GetTextExtentPoint32A(hdc, lpString, c, psizl);
+}
+
+static int WINAPI Hook_DrawTextA(HDC hdc, LPCSTR lpchText, int cchText, LPRECT lprc, UINT format) {
+    if (!lpchText || cchText == 0) {
+        return DrawTextW(hdc, L"", 0, lprc, format);
+    }
+    int len = (cchText < 0) ? static_cast<int>(strlen(lpchText)) : cchText;
+    std::wstring w = TranslateOrDecode(lpchText, len);
+    if (w.empty()) {
+        return DrawTextA(hdc, lpchText, cchText, lprc, format);
+    }
+    if (lprc && (format & DT_CALCRECT) == 0) {
+        COLORREF origCol = GetTextColor(hdc);
+        int lum = static_cast<int>(GetRValue(origCol)) + static_cast<int>(GetGValue(origCol)) + static_cast<int>(GetBValue(origCol));
+        if (lum > 48) {
+            int oldBk = SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, RGB(0, 0, 0));
+            for (int oy = -1; oy <= 1; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) {
+                    if (ox != 0 || oy != 0) {
+                        RECT rc = *lprc;
+                        OffsetRect(&rc, ox, oy);
+                        DrawTextW(hdc, w.data(), static_cast<int>(w.size()), &rc, format);
+                    }
+                }
+            }
+            SetTextColor(hdc, origCol);
+            SetBkMode(hdc, oldBk);
+        }
+    }
+    return DrawTextW(hdc, w.data(), static_cast<int>(w.size()), lprc, format);
+}
+
+static int WINAPI Hook_MessageBoxA(HWND hWnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType) {
+    if (lpText) {
+        LogMsg("[MessageBoxA] caption='%s' text='%s'", lpCaption ? lpCaption : "", lpText);
+    }
+    std::wstring wText = lpText ? TranslateOrDecode(lpText, static_cast<int>(strlen(lpText))) : L"";
+    std::wstring wCap  = lpCaption ? TranslateOrDecode(lpCaption, static_cast<int>(strlen(lpCaption))) : L"";
+    return MessageBoxW(hWnd, wText.c_str(), wCap.c_str(), uType);
+}
+
+static MCIERROR WINAPI Hook_mciSendCommandA(MCIDEVICEID IDDevice, UINT uMsg, DWORD_PTR fdwCommand, DWORD_PTR dwParam) {
+    (void)IDDevice;
+    (void)fdwCommand;
+    if (uMsg == MCI_OPEN && dwParam) {
+        auto* p = reinterpret_cast<LPMCI_OPEN_PARMSA>(dwParam);
+        p->wDeviceID = 1;
+    } else if (uMsg == MCI_STATUS && dwParam) {
+        auto* p = reinterpret_cast<LPMCI_STATUS_PARMS>(dwParam);
+        p->dwReturn = MCI_MODE_STOP;
+    }
+    return 0;
+}
+
+typedef BOOL (WINAPI *PFN_GloriaMapCursorPos)(LPPOINT);
+typedef BOOL (WINAPI *PFN_GloriaUnmapCursorPos)(int*, int*);
+static PFN_GloriaMapCursorPos   g_mapCursorPos   = nullptr;
+static PFN_GloriaUnmapCursorPos g_unmapCursorPos = nullptr;
+
+static BOOL WINAPI Hook_GetCursorPos(LPPOINT lpPoint) {
+    BOOL ok = GetCursorPos(lpPoint);
+    if (!ok || !lpPoint) return ok;
+    if (!g_mapCursorPos) {
+        HMODULE hDd = GetModuleHandleA("ddraw.dll");
+        if (hDd) {
+            g_mapCursorPos = reinterpret_cast<PFN_GloriaMapCursorPos>(
+                GetProcAddress(hDd, "Gloria_MapCursorPos"));
+        }
+    }
+    if (g_mapCursorPos) {
+        g_mapCursorPos(lpPoint);
+    }
+    return TRUE;
+}
+
+static BOOL WINAPI Hook_SetCursorPos(int X, int Y) {
+    if (!g_unmapCursorPos) {
+        HMODULE hDd = GetModuleHandleA("ddraw.dll");
+        if (hDd) {
+            g_unmapCursorPos = reinterpret_cast<PFN_GloriaUnmapCursorPos>(
+                GetProcAddress(hDd, "Gloria_UnmapCursorPos"));
+        }
+    }
+    if (g_unmapCursorPos) {
+        if (!g_unmapCursorPos(&X, &Y)) {
+            return TRUE; // Window not focused or not ready: safe no-op
+        }
+    }
+    return SetCursorPos(X, Y);
+}
+
+// Resolve CP949 audio path across ALL Windows locales (ko-KR / zh-CN / ja-JP / en-US):
+// Tries true Korean Unicode (CP949) first, then current OS CP_ACP, then CP936/CP932/CP1252
+// so WAV voices & SFX work even if the game was installed on one locale and copied to another!
+static std::wstring ResolveAudioPathW(const char* rawPath) {
+    if (!rawPath || rawPath[0] == '\0') return {};
+    int len = static_cast<int>(strlen(rawPath));
+    static const UINT kCodePages[] = { 949, CP_ACP, 936, 932, 1252 };
+    std::wstring firstCandidate;
+    for (UINT cp : kCodePages) {
+        std::wstring cand = DecodeToWide(cp, rawPath, len);
+        if (cand.empty()) continue;
+        if (firstCandidate.empty()) firstCandidate = cand;
+        if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return cand;
+        }
+        // If relative path, also test against g_exeDir
+        if (cand.size() >= 2 && cand[1] != L':' && cand[0] != L'\\' && g_exeDir[0] != L'\0') {
+            std::wstring full = std::wstring(g_exeDir) + L"\\" + cand;
+            if (GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                return full;
+            }
+        }
+    }
+    return firstCandidate;
+}
+
+static DWORD g_mainThreadId      = 0;
+static DWORD g_lastPumpTick      = 0;
+static bool  g_lastSndWasVoice   = false;
+static DWORD g_lastVoiceStartTick = 0;
+
+static void PumpQueueIfDue() {
+    if (GetCurrentThreadId() != g_mainThreadId) return;
+    DWORD now = GetTickCount();
+    if (now - g_lastPumpTick >= 15) {
+        MSG msg;
+        PeekMessageA(&msg, nullptr, 0, 0, PM_NOREMOVE);
+        g_lastPumpTick = now;
+    }
+}
+
+static VOID WINAPI Hook_Sleep(DWORD dwMilliseconds) {
+    PumpQueueIfDue();
+    Sleep(dwMilliseconds);
+}
+
+static BOOL WINAPI Hook_PeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg) {
+    g_lastPumpTick = GetTickCount();
+    BOOL ok = PeekMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
+    if (ok && lpMsg && (wRemoveMsg & PM_REMOVE) != 0 && g_lastSndWasVoice) {
+        bool isSkipInput = (lpMsg->message == WM_LBUTTONDOWN) ||
+                           (lpMsg->message == WM_KEYDOWN && (lpMsg->wParam == VK_SPACE || lpMsg->wParam == VK_RETURN));
+        if (isSkipInput && (GetTickCount() - g_lastVoiceStartTick > 80)) {
+            sndPlaySoundW(nullptr, 0);
+            g_lastSndWasVoice = false;
+        }
+    }
+    return ok;
+}
+
+static BOOL WINAPI Hook_sndPlaySoundA(LPCSTR lpszSound, UINT fuSound) {
+    if (!lpszSound) {
+        g_lastSndWasVoice = false;
+        return sndPlaySoundW(nullptr, fuSound);
+    }
+    if ((fuSound & SND_MEMORY) != 0) {
+        return sndPlaySoundA(lpszSound, fuSound);
+    }
+    bool hasHangul = false;
+    bool hasDigit  = false;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(lpszSound); *p; ++p) {
+        if (*p >= 0xB0 && *p <= 0xC8) hasHangul = true;
+        if (*p >= '0' && *p <= '9') hasDigit = true;
+    }
+    g_lastSndWasVoice = (hasHangul && hasDigit);
+    if (g_lastSndWasVoice) {
+        g_lastVoiceStartTick = GetTickCount();
+    }
+    std::wstring wpath = ResolveAudioPathW(lpszSound);
+    if (!wpath.empty()) {
+        return sndPlaySoundW(wpath.c_str(), fuSound | SND_NODEFAULT);
+    }
+    return sndPlaySoundA(lpszSound, fuSound | SND_NODEFAULT);
+}
+
+static HMMIO WINAPI Hook_mmioOpenA(LPSTR pszFileName, LPMMIOINFO pmmioinfo, DWORD fdwOpen) {
+    if (pszFileName && pszFileName[0] != '\0') {
+        bool hasNonAscii = false;
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(pszFileName); *p; ++p) {
+            if (*p >= 0x80) { hasNonAscii = true; break; }
+        }
+        if (hasNonAscii) {
+            std::wstring wpath = ResolveAudioPathW(pszFileName);
+            if (!wpath.empty()) {
+                HMMIO h = mmioOpenW(&wpath[0], pmmioinfo, fdwOpen);
+                if (h) return h;
+            }
+        }
+    }
+    return mmioOpenA(pszFileName, pmmioinfo, fdwOpen);
+}
+
+// ============================================================================
+// Verified in-memory patching & IAT hooking for hergloria.exe
+// ============================================================================
+struct BytePatch {
+    const char* name;
+    DWORD va;
+    size_t len;
+    const BYTE* expected;
+    const BYTE* replacement;
+};
+
+static bool ApplyVerifiedPatches() {
+    static const BYTE exp_mciopen[] = { 0x75, 0x17 };             // 0x004663CF: TMediaPlayer.CheckIfOpen
+    static const BYTE rep_mciopen[] = { 0xEB, 0x17 };
+
+    static const BYTE exp_findcd[]  = { 0x55, 0x8B, 0xEC };       // 0x004788EC: FindCDDrive
+    static const BYTE rep_findcd[]  = { 0x33, 0xC0, 0xC3 };
+
+    static const BYTE exp_playbgm[] = { 0x53, 0x56, 0x83, 0xC4, 0xE8 }; // 0x00478A70: PlayBGM
+    BYTE rep_playbgm[5] = { 0xE9, 0, 0, 0, 0 };
+    DWORD relBgm = reinterpret_cast<DWORD>(&Trampoline_PlayBGM) - (0x00478A70 + 5);
+    memcpy(rep_playbgm + 1, &relBgm, 4);
+
+    static const BYTE exp_avi[]     = { 0x55, 0x8B, 0xEC };       // 0x00478CEC: PlayOpeningAVI
+    static const BYTE rep_avi[]     = { 0xC3, 0x90, 0x90 };
+
+    static const BYTE exp_notify[]  = { 0x53, 0x56, 0x8B };       // 0x00478E6C: MediaPlayerNotify
+    static const BYTE rep_notify[]  = { 0xC3, 0x90, 0x90 };
+
+    static const BYTE exp_deact[]   = { 0x75, 0x0C };             // 0x0047C1FE: FormDeactivate
+    static const BYTE rep_deact[]   = { 0xEB, 0x0C };
+
+    static const BYTE exp_altkey[]  = { 0x75, 0x10 };             // 0x0047C225: FormKeyDown VK_MENU
+    static const BYTE rep_altkey[]  = { 0xEB, 0x10 };
+
+    static const BYTE exp_nocd[]    = { 0x72, 0x3F };             // 0x0047E28B: Bypass CD-2 check
+    static const BYTE rep_nocd[]    = { 0xEB, 0x3F };
+
+    static const BYTE exp_cfgfont[] = { 0xC6, 0x43, 0x03, 0x01 }; // 0x0047E2DA: Disable bitmap font
+    static const BYTE rep_cfgfont[] = { 0xC6, 0x43, 0x03, 0x00 };
+
+    static const BYTE exp_gdi_lg[]  = { 0x74, 0x37 };             // 0x0051D038: Force GDI large
+    static const BYTE rep_gdi_lg[]  = { 0xEB, 0x37 };
+
+    static const BYTE exp_gdi_sm[]  = { 0x74, 0x37 };             // 0x0051D1A0: Force GDI small
+    static const BYTE rep_gdi_sm[]  = { 0xEB, 0x37 };
+
+    static const BYTE exp_optch[]   = { 0xE8, 0xB9, 0xEE, 0xFF, 0xFF }; // 0x0051FC22: call 0x0051EAE0
+    BYTE rep_optch[5] = { 0xE8, 0, 0, 0, 0 };
+    DWORD relOptCh = reinterpret_cast<DWORD>(&Trampoline_OptionMenuChoice) - (0x0051FC22 + 5);
+    memcpy(rep_optch + 1, &relOptCh, 4);
+
+    static const BYTE exp_optloop[] = { 0xE8, 0x5C, 0xF0, 0xFF, 0xFF }; // 0x00520BB3: call 0x0051FC14
+    BYTE rep_optloop[5] = { 0xE8, 0, 0, 0, 0 };
+    DWORD relOptLoop = reinterpret_cast<DWORD>(&Trampoline_LoopOptionMenu) - (0x00520BB3 + 5);
+    memcpy(rep_optloop + 1, &relOptLoop, 4);
+
+    static const BYTE exp_loadopt[] = { 0xE8, 0x2F, 0xE5, 0xFF, 0xFF }; // 0x0052043C: call 0x0051E970 (LoadOption)
+    BYTE rep_loadopt[5] = { 0xE8, 0, 0, 0, 0 };
+    DWORD relLoadOpt = reinterpret_cast<DWORD>(&Trampoline_SafeLoadOption) - (0x0052043C + 5);
+    memcpy(rep_loadopt + 1, &relLoadOpt, 4);
+
+    // Left-align full-width bottom dialogue box (0x004B8652: x = 24)
+    static const BYTE exp_dlgx1[] = {
+        0x81, 0xEA, 0xC8, 0x00, 0x00, 0x00, 0x2B, 0xD0, 0xD1, 0xFA,
+        0x79, 0x03, 0x83, 0xD2, 0x00, 0x83, 0xC2, 0x14
+    };
+    static const BYTE rep_dlgx1[] = {
+        0xBA, 0x18, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+
+    // Left-align face-avatar dialogue box right next to avatar (0x004B892E: x = 120)
+    static const BYTE exp_dlgx2[] = {
+        0x83, 0xEA, 0x78, 0x2B, 0xD0, 0xD1, 0xFA, 0x79, 0x03, 0x83,
+        0xD2, 0x00, 0x83, 0xC2, 0x78
+    };
+    static const BYTE rep_dlgx2[] = {
+        0xBA, 0x78, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90
+    };
+
+    // Left-align right-side portrait / top dialogue box (0x004B8C08: x = 24)
+    static const BYTE exp_dlgx3[] = {
+        0x50, 0xA1, 0x3C, 0x1B, 0x54, 0x00, 0x0F, 0xBF, 0x00, 0x5A,
+        0x2B, 0xC2, 0xD1, 0xF8, 0x79, 0x03, 0x83, 0xD0, 0x00
+    };
+    static const BYTE rep_dlgx3[] = {
+        0xB8, 0x18, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+
+    // Top-align dialogue box lines (0x0053E37C: {40, 30, 20, 10, 0} -> {2, 2, 2, 2, 0})
+    static const BYTE exp_dlgy[] = {
+        0x28, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00, 0x00,
+        0x14, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    };
+    static const BYTE rep_dlgy[] = {
+        0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    };
+
+    // Center-align all TMenu items (0x0051D58B: call 0x0051D00C)
+    static const BYTE exp_menuc[] = { 0xE8, 0x7C, 0xFA, 0xFF, 0xFF };
+    BYTE rep_menuc[5] = { 0xE8, 0, 0, 0, 0 };
+    DWORD relMenuC = reinterpret_cast<DWORD>(&Trampoline_MenuDrawCentered) - (0x0051D58B + 5);
+    memcpy(rep_menuc + 1, &relMenuC, 4);
+
+    const BytePatch patches[] = {
+        { "Compat_SkipMciCheckOpen", 0x004663CF, sizeof(exp_mciopen), exp_mciopen, rep_mciopen },
+        { "NoCD_DisableDriveScan",   0x004788EC, sizeof(exp_findcd),  exp_findcd,  rep_findcd  },
+        { "NoCD_HookLocalPlayBGM",   0x00478A70, sizeof(exp_playbgm), exp_playbgm, rep_playbgm },
+        { "Compat_SkipIndeoAVI",     0x00478CEC, sizeof(exp_avi),     exp_avi,     rep_avi     },
+        { "NoCD_SkipMciNotify",      0x00478E6C, sizeof(exp_notify),  exp_notify,  rep_notify  },
+        { "Compat_NoDeactTerminate", 0x0047C1FE, sizeof(exp_deact),   exp_deact,   rep_deact   },
+        { "Compat_NoAltKeyAbort",    0x0047C225, sizeof(exp_altkey),  exp_altkey,  rep_altkey  },
+        { "NoCD_BypassCD2Check",     0x0047E28B, sizeof(exp_nocd),    exp_nocd,    rep_nocd    },
+        { "Font_DisableBitmapCfg",   0x0047E2DA, sizeof(exp_cfgfont), exp_cfgfont, rep_cfgfont },
+        { "UX_DialogLeftAlignFull",  0x004B8652, sizeof(exp_dlgx1),   exp_dlgx1,   rep_dlgx1   },
+        { "UX_DialogLeftAlignFace",  0x004B892E, sizeof(exp_dlgx2),   exp_dlgx2,   rep_dlgx2   },
+        { "UX_DialogLeftAlignRight", 0x004B8C08, sizeof(exp_dlgx3),   exp_dlgx3,   rep_dlgx3   },
+        { "Font_ForceGDI_Large",     0x0051D038, sizeof(exp_gdi_lg),  exp_gdi_lg,  rep_gdi_lg  },
+        { "Font_ForceGDI_Small",     0x0051D1A0, sizeof(exp_gdi_sm),  exp_gdi_sm,  rep_gdi_sm  },
+        { "UX_MenuCenterItems",      0x0051D58B, sizeof(exp_menuc),   exp_menuc,   rep_menuc   },
+        { "UX_OptionMenuCapture",    0x0051FC22, sizeof(exp_optch),   exp_optch,   rep_optch   },
+        { "Compat_SafeLoadOption",   0x0052043C, sizeof(exp_loadopt), exp_loadopt, rep_loadopt },
+        { "UX_OptionMenuStayLoop",   0x00520BB3, sizeof(exp_optloop), exp_optloop, rep_optloop },
+        { "UX_DialogTopAlignTable",  0x0053E37C, sizeof(exp_dlgy),    exp_dlgy,    rep_dlgy    },
+    };
+
+    for (const auto& p : patches) {
+        const BYTE* addr = reinterpret_cast<const BYTE*>(p.va);
+        if (memcmp(addr, p.expected, p.len) != 0) {
+            LogMsg("[SKIP] Byte mismatch at 0x%08lX (%s)", p.va, p.name);
+            return false;
+        }
+    }
+
+    for (const auto& p : patches) {
+        BYTE* addr = reinterpret_cast<BYTE*>(p.va);
+        DWORD oldProt = 0;
+        if (VirtualProtect(addr, p.len, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            memcpy(addr, p.replacement, p.len);
+            VirtualProtect(addr, p.len, oldProt, &oldProt);
+            FlushInstructionCache(GetCurrentProcess(), addr, p.len);
+            LogMsg("[OK] Applied patch %s at 0x%08lX", p.name, p.va);
+        } else {
+            LogMsg("[ERR] VirtualProtect failed at 0x%08lX (%s)", p.va, p.name);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool PatchIATSlot(DWORD iatVa, void* hookFunc) {
+    DWORD* slot = reinterpret_cast<DWORD*>(iatVa);
+    DWORD oldProt = 0;
+    if (!VirtualProtect(slot, sizeof(DWORD), PAGE_READWRITE, &oldProt)) return false;
+    *slot = reinterpret_cast<DWORD>(hookFunc);
+    VirtualProtect(slot, sizeof(DWORD), oldProt, &oldProt);
+    return true;
+}
+
+static void InitGloriaHook() {
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    const wchar_t* slash = wcsrchr(exePath, L'\\');
+    const wchar_t* baseName = slash ? (slash + 1) : exePath;
+    if (_wcsicmp(baseName, L"hergloria.exe") != 0) return;
+
+    if (slash) {
+        size_t dirLen = static_cast<size_t>(slash - exePath);
+        if (dirLen < MAX_PATH) {
+            wcsncpy_s(g_exeDir, exePath, dirLen);
+            g_exeDir[dirLen] = L'\0';
+        }
+    }
+
+    g_mainThreadId = GetCurrentThreadId();
+    OpenLog();
+    LogMsg("gloria_hook loaded into hergloria.exe");
+    LoadCustomFont();
+    LoadUiDictionary();
+
+    if (!ApplyVerifiedPatches()) {
+        LogMsg("Aborting IAT hooks because executable verification failed.");
+        return;
+    }
+
+    struct IatSlot { const char* name; DWORD va; void* hook; };
+    const IatSlot hooks[] = {
+        { "gdi32!CreateFontIndirectA",   0x0064449C, reinterpret_cast<void*>(&Hook_CreateFontIndirectA)   },
+        { "gdi32!ExtTextOutA",           0x00644474, reinterpret_cast<void*>(&Hook_ExtTextOutA)           },
+        { "gdi32!GetTextExtentPoint32A", 0x0064442C, reinterpret_cast<void*>(&Hook_GetTextExtentPoint32A) },
+        { "gdi32!GetTextExtentPointA",   0x00644428, reinterpret_cast<void*>(&Hook_GetTextExtentPointA)   },
+        { "user32!DrawTextA",            0x006446FC, reinterpret_cast<void*>(&Hook_DrawTextA)             },
+        { "user32!MessageBoxA#1",        0x00644224, reinterpret_cast<void*>(&Hook_MessageBoxA)           },
+        { "user32!MessageBoxA#2",        0x006445A4, reinterpret_cast<void*>(&Hook_MessageBoxA)           },
+        { "user32!GetCursorPos",         0x006446A8, reinterpret_cast<void*>(&Hook_GetCursorPos)          },
+        { "user32!SetCursorPos",         0x00644544, reinterpret_cast<void*>(&Hook_SetCursorPos)          },
+        { "user32!PeekMessageA",         0x00644594, reinterpret_cast<void*>(&Hook_PeekMessageA)          },
+        { "kernel32!Sleep",              0x006442A4, reinterpret_cast<void*>(&Hook_Sleep)                 },
+        { "winmm!sndPlaySoundA",         0x00644800, reinterpret_cast<void*>(&Hook_sndPlaySoundA)         },
+        { "winmm!mciSendCommandA",       0x00644804, reinterpret_cast<void*>(&Hook_mciSendCommandA)       },
+    };
+    for (const auto& h : hooks) {
+        bool ok = PatchIATSlot(h.va, h.hook);
+        LogMsg("[%s] IAT slot 0x%08lX (%s)", ok ? "OK" : "ERR", h.va, h.name);
+    }
+
+    // Hook SMSound.dll!mmioOpenA (IAT RVA 0x0004365C) so Korean CP949 WAV filenames work on any OS locale
+    HMODULE hSm = GetModuleHandleA("SMSound.dll");
+    if (hSm) {
+        DWORD smIatVa = reinterpret_cast<DWORD>(hSm) + 0x0004365C;
+        bool okSm = PatchIATSlot(smIatVa, reinterpret_cast<void*>(&Hook_mmioOpenA));
+        LogMsg("[%s] SMSound.dll!mmioOpenA IAT slot 0x%08lX", okSm ? "OK" : "ERR", smIatVa);
+    }
+}
+
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
+    if (fdwReason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hinstDLL);
+        InitGloriaHook();
+    } else if (fdwReason == DLL_PROCESS_DETACH) {
+        if (g_currentBgmTrack > 0) {
+            mciSendStringW(L"close gloria_bgm", nullptr, 0, nullptr);
+        }
+        if (g_hasCustomFont && g_fontPath[0] != L'\0') {
+            RemoveFontResourceExW(g_fontPath, FR_PRIVATE, nullptr);
+            g_hasCustomFont = false;
+        }
+        if (g_log) {
+            fclose(g_log);
+            g_log = nullptr;
+        }
+    }
+    return TRUE;
+}

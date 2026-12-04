@@ -1,0 +1,50 @@
+# Gloria in Excelsis Deo 简体中文汉化与免 CD 兼容补丁
+
+本项目针对韩国经典 RPG《그녀의 기사단: Gloria in Excelsis Deo》（《她的骑士团：荣耀归于至高之神》，Windows 32 位韩文 v4.0.0 / 2005 复刻版）提供简体中文（`zh-CN`）汉化工具链、免 CD + 本地 BGM 方案以及现代 Windows 10/11 兼容层。
+
+> **当前状态**：免 CD、自研 16 位 RGB565 DirectDraw 缩放兼容层、免转区中文 GDI 渲染及序章 PoC 已在 Windows 10/11 日文区域环境下实机验证通过；全量脚本与内置 UI 文本正在批量汉化与构建中，全流程实机验收尚未完成。
+
+## 支持的原始版本
+
+完整输入清单与 SHA-256 校验值记录在 [manifest/inputs.json](manifest/inputs.json)。构建与运行时补丁严格校验原版文件字节，不匹配的版本会安全跳过补丁：
+
+- 主程序：`hergloria.exe`（1,428,992 字节，SHA-256 `13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4f1baf0b4bfaf7f43c8`）
+- 音频库：`SMSound.dll`（304,640 字节，SHA-256 `7872547192ee74ccafdf394cd7e758cda88b6d6e43e224bce5f2f1e1907bc861`）
+- CD3 音轨：原版 CD3 镜像（`.mds`/`.mdf`，含 23 首 CD-Audio 背景音乐）
+
+## 主要功能
+
+- **现代 Windows 10/11 原生兼容**：自研轻量级 16 位 RGB565 `ddraw.dll`（见 [src/gloria_ddraw/ddraw_wrapper.cpp](src/gloria_ddraw/ddraw_wrapper.cpp)），无需第三方 `cnc-ddraw`，支持自由拖拽缩放、最大化、`Alt+Enter` 无边框全屏及 4:3 等比鼠标坐标映射；已修复切窗口/按 `Alt` 自动退出的原版逻辑，并跳过无法在现代系统解码的 1994 Indeo 3.2 开场 AVI。
+- **免 CD + 本地 BGM**：通过透明代理 `version.dll`（见 [src/gloria_hook/version_proxy.cpp](src/gloria_hook/version_proxy.cpp)）绕过 CD2 检测与 Delphi `TMediaPlayer` 的 `No MCI device open` 异常，并将 `PlayBGM` 重定向至本地 `music\track02.wav`~`track24.wav` 循环播放。
+- **免转区简体中文渲染**：关闭原版韩文专用点阵字库，Hook Win32 GDI 文本测量与绘制 API，按 96 DPI 归一化宋体字号并将 GBK/UI 词典直接转为 UTF-16 绘制；同时 Hook `SMSound.dll!mmioOpenA` 解决非韩文系统下韩文语音文件名加载问题。
+
+## 从源码构建
+
+前置依赖：Windows + PowerShell 7（`pwsh`）+ Visual Studio 2022 Build Tools（x86 MSVC `cl.exe`）。以下命令均在仓库根目录执行：
+
+```powershell
+# 1. 编译自研 16 位 DirectDraw 兼容层与免 CD/中文 Hook DLL
+pwsh -File src\gloria_ddraw\build.ps1
+pwsh -File src\gloria_hook\build.ps1
+
+# 2. （可选）从原版 CD3 镜像提取 23 首 BGM 到 build\music\
+pwsh -File tools\extract_cd3_bgm.ps1
+
+# 3. 合并翻译并生成完整补丁包到 build\full_patch\
+pwsh -File tools\build_full_patch.ps1
+```
+
+安装到默认目录 `C:\Program Files (x86)\hergloria`：右键以管理员身份运行 `build\full_patch\install_patch.bat`（首次安装会自动备份原版 `.sm` 脚本至 `backup_orig_sm\`）。卸载还原请以管理员身份运行 `build\full_patch\uninstall_patch.bat`。
+
+## 仓库目录与文档导航
+
+- [TECHNICAL.md](TECHNICAL.md) — 引擎逆向分析、内存补丁地址/字节记录与已知限制
+- [manifest/inputs.json](manifest/inputs.json) — 原版输入文件 SHA-256 清单
+- [locales/zh-CN/glossary.md](locales/zh-CN/glossary.md) — 简体中文人物、地名与术语规范
+- `src/gloria_ddraw/` — 自研 16 位 RGB565 DirectDraw 兼容层源码
+- `src/gloria_hook/` — `version.dll` 免 CD、本地 BGM 与中文 GDI Hook 源码
+- `tools/` — BGM 提取、CD1 语音文件名修复、全量脚本提取与补丁构建脚本
+
+## 版权与边界说明
+
+本仓库仅包含原创源码、工具脚本、技术文档与汉化文本数据，**不包含任何原版光盘镜像、可执行文件或版权音视频素材**。原版游戏资源版权归原作者（Byulbram Creature / 별바람 크리쳐）所有，请使用个人合法持有的原版安装文件配合本工具构建本地补丁。

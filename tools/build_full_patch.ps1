@@ -1,0 +1,583 @@
+﻿param(
+    [string]$GameDir = "C:\Program Files (x86)\hergloria"
+)
+$ErrorActionPreference = "Stop"
+[System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance)
+$cp949 = [System.Text.Encoding]::GetEncoding(949)
+$cp936 = [System.Text.Encoding]::GetEncoding(936,
+    [System.Text.EncoderExceptionFallback]::new(),
+    [System.Text.DecoderExceptionFallback]::new())
+$cp936Safe = [System.Text.Encoding]::GetEncoding(936)
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+$repoRoot  = Resolve-Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "..")
+$chunkDir  = Join-Path $repoRoot "work\chunks"
+$transDir  = Join-Path $repoRoot "work\translated"
+$localeDir = Join-Path $repoRoot "locales\zh-CN"
+$outDir    = Join-Path $repoRoot "build\full_patch"
+$outData   = Join-Path $outDir "data"
+New-Item -ItemType Directory -Force -Path $outData | Out-Null
+
+# Sanitize any non-GBK characters (e.g. rare Unicode punctuation) to GBK-safe equivalents
+function Sanitize-GBK([string]$s) {
+    $s = $s.Replace('"', '”').Replace('♪', '～').Replace('・', '·').Replace('•', '·').Replace('—', '——').Replace('–', '-')
+    # Replace any remaining non-GBK char safely
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $s.ToCharArray()) {
+        try {
+            $null = $cp936.GetBytes([string]$ch)
+            $null = $sb.Append($ch)
+        } catch {
+            $null = $sb.Append(' ')
+        }
+    }
+    return $sb.ToString()
+}
+
+# ============================================================================
+# 1. Merge UI translations -> locales\zh-CN\ui_zh_cn.tsv & build\full_patch\data\ui_zh_cn.tsv
+# ============================================================================
+$uiSrcFiles = Get-ChildItem $chunkDir -Filter "ui_chunk_*.tsv" | Sort-Object Name
+$uiMap = [ordered]@{}
+$uiTranslated = 0
+$uiTotal = 0
+
+foreach ($sf in $uiSrcFiles) {
+    $tf = Join-Path $transDir $sf.Name
+    $srcLines = Get-Content $sf.FullName -Encoding UTF8 | Where-Object { $_ }
+    $tMap = @{}
+    if (Test-Path $tf) {
+        foreach ($tl in (Get-Content $tf -Encoding UTF8 | Where-Object { $_ })) {
+            $p = $tl -split "`t", 2
+            if ($p.Count -eq 2 -and $p[1].Trim().Length -gt 0) {
+                $tMap[$p[0].Trim()] = $p[1]
+            }
+        }
+    }
+    foreach ($sl in $srcLines) {
+        $p = $sl -split "`t", 2
+        if ($p.Count -lt 2) { continue }
+        $id = $p[0].Trim()
+        $kr = $p[1]
+        $uiTotal++
+        if ($tMap.ContainsKey($id)) {
+            $zh = Sanitize-GBK $tMap[$id]
+            $uiMap[$kr] = $zh
+            $uiTranslated++
+        }
+    }
+}
+
+# Add newly extracted EXE UI + item/location/unit/NPC translations (missing_ui_01/02.tsv, missing_extra_01/02.tsv, missing_disc_01/02.tsv)
+foreach ($extraTsv in @("missing_ui_01.tsv", "missing_ui_02.tsv", "missing_extra_01.tsv", "missing_extra_02.tsv", "missing_disc_01.tsv", "missing_disc_02.tsv")) {
+    $ep = Join-Path $transDir $extraTsv
+    if (Test-Path $ep) {
+        foreach ($tl in (Get-Content $ep -Encoding UTF8 | Where-Object { $_ -and -not $_.StartsWith("#") })) {
+            $p = $tl -split "`t", 2
+            if ($p.Count -eq 2 -and $p[0].Length -gt 0 -and $p[1].Trim().Length -gt 0) {
+                $zh = Sanitize-GBK $p[1].Trim()
+                $uiMap[$p[0]] = $zh
+                $uiTranslated++
+            }
+        }
+    }
+}
+
+# Clean up awkward spaces between CJK characters in menu items (e.g. "游   戏   选   项" -> "游戏选项", "   事 件 插 画   " -> "事件插画")
+$cleanKeys = @($uiMap.Keys)
+foreach ($k in $cleanKeys) {
+    $v = $uiMap[$k]
+    $vt = $v.Trim()
+    if ($vt -match '^([\u4E00-\u9FFF]\s+)+[\u4E00-\u9FFF]$' -or ($vt -match '[\u4E00-\u9FFF]\s+[\u4E00-\u9FFF]' -and ($k -match '\s{2,}' -or $k -match '^[\s]*[\uAC00-\uD7A3]\s+[\uAC00-\uD7A3]\s+[\uAC00-\uD7A3]'))) {
+        while ($vt -match '([\u4E00-\u9FFF])\s+([\u4E00-\u9FFF])') {
+            $vt = $vt -replace '([\u4E00-\u9FFF])\s+([\u4E00-\u9FFF])', '$1$2'
+        }
+        $uiMap[$k] = $vt
+    } elseif ($vt -notmatch '\s{3,}') {
+        $uiMap[$k] = $vt
+    }
+}
+
+# Add formatted HUD fragments, equipment ShortStrings, & battle curse/incantation ShortStrings
+$extraUi = [ordered]@{
+    "- 전투 불가 -" = "- 无法战斗 -"
+    "- 중독 상태 -" = "- 中毒状态 -"
+    "그녀의 기사단" = "她的骑士团"
+    "리네르드 넬 아이아스" = "利奈尔德·内尔·艾亚斯"
+    "넬" = "内尔"
+    "소지물품" = "持有物品"
+    "공주의 소지물품" = "公主的持有物品"
+    "간섭의 저주!" = "干涉的诅咒！"
+    "고통의 저주!" = "痛苦的诅咒！"
+    "공허와 정화된 암흑만이 남을지라." = "唯余空虚与净化的暗黑。"
+    "기생흡령충!" = "寄生吸灵虫！"
+    "긴장의 저주!" = "紧张的诅咒！"
+    "끝없는 암흑이여, 그 진실을 숨겨다오!" = "无尽的暗黑啊，请将那真相隐藏吧！"
+    "나약함의 저주!" = "软弱的诅咒！"
+    "낙망의 저주!" = "失望的诅咒！"
+    "느껴봐라 화염의 향기가 느껴지지 않는가!" = "感受吧，难道闻不到火焰的芬芳吗！"
+    "대지여 정화되어 너의 봉인을 풀어라!!" = "大地啊，净化并解开你的封印吧！！"
+    "둔마의 저주!" = "钝魔的诅咒！"
+    "마비의 저주!" = "麻痹的诅咒！"
+    "마취의 저주!" = "麻醉的诅咒！"
+    "망설임의 저주!" = "犹豫的诅咒！"
+    "모든 다리를 붙잡아라.. 척박한 땅이여!" = "抓住所有的双腿吧……贫瘠的大地啊！"
+    "모든것을 사르고 진실만을 남기는 태초의 존재여," = "焚尽万物、唯留真相的太初存在啊，"
+    "무기력의 저주!" = "无力的诅咒！"
+    "미혹의 저주!" = "迷惑的诅咒！"
+    "성령의 정화!!" = "圣灵的净化！！"
+    "속박의 저주!" = "束缚的诅咒！"
+    "습관의 저주!" = "习惯的诅咒！"
+    "실존하는 존재여, 정해진 법칙을 벗어나지 못하는 한계여," = "实存之物啊，无法挣脱既定法则的极限啊，"
+    "여기 내가 너를 부르니, 나의 명에 응하라." = "我在此呼唤你，回应我的号令吧。"
+    "의식의 차단!" = "意识阻断！"
+    "이것은 신의 법칙, 이제 내가 그것을 불러내리라." = "此乃神之法则，如今我将把它唤出。"
+    "이것이 진짜 마법의 힘이다. 보아라 느껴라!" = "这才是真正的魔法之力，看吧，感受吧！"
+    "저주소멸" = "诅咒消散"
+    "정신붕괴!" = "精神崩溃！"
+    "족쇄의 저주!" = "枷锁的诅咒！"
+    "존재의 아래서 의지를 떠받드는 믿음이여," = "在存在之下支撑意志的信念啊，"
+    "질풍의 가호!!" = "疾风的加护！！"
+    "초자연적인 힘은 사라지고 진실만이 남을지어다!!" = "超自然的力量消散，唯有真相留存！！"
+    "침묵하라 모든 원소들이여!!" = "沉默吧，所有的元素们啊！！"
+    "침묵하라 물이여!" = "沉默吧，水啊！"
+    "침묵하라 바람이여!" = "沉默吧，风啊！"
+    "침묵하라! 대지여!" = "沉默吧！大地啊！"
+    "침묵하라! 불이여!" = "沉默吧！火啊！"
+    "타올라라! 광기어린 달이여! 너의 주술을 태워라!!" = "燃烧吧！疯狂的明月啊！燃起你的咒术吧！！"
+    "폭살의 저주!" = "爆杀的诅咒！"
+    "피로의 저주!" = "疲劳的诅咒！"
+    "현실과 또다른 현실의 경계에서 하늘을 돌아보는 구름이여," = "在现实与另一重现实的边界回望天空的云彩啊，"
+    "흡혈의 악령!" = "吸血的恶灵！"
+    # Battle UI & Defence/Move strings
+    "접근하면 공격" = "接近即攻击"
+    "맞받아치기" = "迎击反攻"
+    "공격을 방어" = "防御攻击"
+    "공격을" = "攻击"
+    "이동거리" = "移动距离"
+    "행동력부족" = "行动力不足"
+    "전투를 중지할까요" = "要中止战斗吗"
+    "전투를 중지할까요?(Y/N)" = "要中止战斗吗？(Y/N)"
+    # Unified middle-dot multi-part character names
+    "넬 아이아스" = "内尔·艾亚斯"
+    "쥬농 아스페디온" = "茱侬·阿斯佩迪昂"
+    "아스페디온" = "阿斯佩迪昂"
+    "레미앙 드 그레이스폰드" = "蕾米安·德·格雷斯庞德"
+    "레미앙 그레이스폰드" = "蕾米安·格雷斯庞德"
+    "바스칼 로란드" = "巴斯卡尔·罗兰德"
+    "바스칼 노이만" = "巴斯卡尔·诺伊曼"
+    "아스가르드 실린지" = "阿斯加德·西林吉"
+    "시루마 세이라" = "希尔玛·塞拉"
+    "엘피온 사피스" = "艾尔菲昂·萨菲斯"
+    "레지안 사피스" = "雷吉安·萨菲斯"
+    "라파엘 리오 아이아스" = "拉斐尔·里奥·艾亚斯"
+}
+foreach ($k in $extraUi.Keys) {
+    $uiMap[$k] = $extraUi[$k]
+}
+foreach ($exUiName in @("ui_exe_extra_1.tsv", "ui_exe_extra_2.tsv")) {
+    $exUiPath = Join-Path $localeDir $exUiName
+    if (Test-Path $exUiPath) {
+        foreach ($tl in (Get-Content $exUiPath -Encoding UTF8 | Where-Object { $_ -and -not $_.StartsWith("#") })) {
+            $p = $tl -split "`t", 2
+            if ($p.Count -eq 2 -and $p[0].Length -gt 0 -and $p[1].Trim().Length -gt 0) {
+                $zhVal = (Sanitize-GBK $p[1].Trim())
+                if ($zhVal -match '^[^，。]+。$') { $zhVal = $zhVal.Substring(0, $zhVal.Length - 1) }
+                if (-not $uiMap.Contains($p[0])) { $uiMap[$p[0]] = $zhVal }
+            }
+        }
+    }
+}
+
+$uiSb = New-Object System.Text.StringBuilder
+$null = $uiSb.AppendLine("# source_kr`ttarget_zh_cn")
+foreach ($k in $uiMap.Keys) {
+    $null = $uiSb.AppendLine("$k`t$($uiMap[$k])")
+}
+$uiCatalogPath = Join-Path $localeDir "ui_zh_cn.tsv"
+[System.IO.File]::WriteAllText($uiCatalogPath, $uiSb.ToString(), $utf8NoBom)
+[System.IO.File]::WriteAllText((Join-Path $outData "ui_zh_cn.tsv"), $uiSb.ToString(), $utf8NoBom)
+Write-Host "[OK] Merged UI translations: $uiTranslated / $uiTotal (+ extra) -> data\ui_zh_cn.tsv"
+
+# ============================================================================
+# 2. Merge Script translations -> locales\zh-CN\scripts_zh_cn.tsv & rebuild all .sm files
+# ============================================================================
+$smSrcFiles = Get-ChildItem $chunkDir -Filter "sm_chunk_*.tsv" | Sort-Object Name
+$smMap = @{}
+$smTranslated = 0
+$smTotal = 0
+
+foreach ($sf in $smSrcFiles) {
+    $tf = Join-Path $transDir $sf.Name
+    $srcLines = Get-Content $sf.FullName -Encoding UTF8 | Where-Object { $_ }
+    $tMap = @{}
+    if (Test-Path $tf) {
+        foreach ($tl in (Get-Content $tf -Encoding UTF8 | Where-Object { $_ })) {
+            $p = $tl -split "`t", 2
+            if ($p.Count -eq 2 -and $p[1].Trim().Length -gt 0) {
+                $tMap[$p[0].Trim()] = $p[1]
+            }
+        }
+    }
+    foreach ($sl in $srcLines) {
+        $p = $sl -split "`t", 2
+        if ($p.Count -lt 2) { continue }
+        $id = $p[0].Trim()
+        $kr = $p[1]
+        $smTotal++
+        if ($tMap.ContainsKey($id)) {
+            $smMap[$kr] = Sanitize-GBK $tMap[$id]
+            $smTranslated++
+        }
+    }
+}
+
+# Also overlay our reviewed PoC prologue.sm translations and missing_extra_01/02 dialogue fixes
+$pocPrologue = Get-Content (Join-Path $localeDir "poc_prologue.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+foreach ($e in $pocPrologue) {
+    $smMap[$e.source] = Sanitize-GBK $e.target
+}
+foreach ($exTsv in @("missing_extra_01.tsv", "missing_extra_02.tsv")) {
+    $exPath = Join-Path $transDir $exTsv
+    if (Test-Path $exPath) {
+        foreach ($tl in (Get-Content $exPath -Encoding UTF8 | Where-Object { $_ -and -not $_.StartsWith("#") })) {
+            $p = $tl -split "`t", 2
+            if ($p.Count -eq 2 -and $p[0].Length -gt 0 -and $p[1].Trim().Length -gt 0) {
+                $smMap[$p[0]] = Sanitize-GBK $p[1].Trim()
+            }
+        }
+    }
+}
+
+$smSb = New-Object System.Text.StringBuilder
+$null = $smSb.AppendLine("# source_kr`ttarget_zh_cn")
+foreach ($k in $smMap.Keys) {
+    $null = $smSb.AppendLine("$k`t$($smMap[$k])")
+}
+[System.IO.File]::WriteAllText((Join-Path $localeDir "scripts_zh_cn.tsv"), $smSb.ToString(), $utf8NoBom)
+Write-Host "[OK] Merged Script translations: $smTranslated / $smTotal unique strings"
+
+# Load NPC hover Discription <...> translations
+$discMap = @{}
+foreach ($dt in @("missing_disc_01.tsv", "missing_disc_02.tsv")) {
+    $dp = Join-Path $transDir $dt
+    if (Test-Path $dp) {
+        foreach ($tl in (Get-Content $dp -Encoding UTF8 | Where-Object { $_ -and -not $_.StartsWith("#") })) {
+            $p = $tl -split "`t", 2
+            if ($p.Count -eq 2 -and $p[0].Trim().Length -gt 0 -and $p[1].Trim().Length -gt 0) {
+                $zh = (Sanitize-GBK $p[1].Trim()).Replace('<', '《').Replace('>', '》')
+                $discMap[$p[0].Trim()] = $zh
+            }
+        }
+    }
+}
+Write-Host "[OK] Loaded $($discMap.Count) NPC hover Discription translations"
+
+# Rebuild all .sm files (prefer backup_orig_sm\ when patch was already installed!)
+$cmdRegex = [regex]'^(\s*(?:talk|add talk|대사준비|add monologue|direct hangul ex|direct hangul2|direct hangul|print hangul|String\.Add)\s*\([^"]*)"([^"]+)"(.*)$'
+$smSourceDir = if (Test-Path (Join-Path $GameDir "backup_orig_sm")) { Join-Path $GameDir "backup_orig_sm" } else { Join-Path $GameDir "data" }
+$origSmFiles = Get-ChildItem (Join-Path $smSourceDir "*.sm") | Sort-Object Name
+$rebuiltFiles = 0
+$totalReplacedLines = 0
+$totalDiscReplaced = 0
+$totalUntranslatedLines = 0
+
+foreach ($f in $origSmFiles) {
+    $srcPath = $f.FullName
+    $bakPath = "$srcPath.orig.bak"
+    if (Test-Path $bakPath) { $srcPath = $bakPath }
+
+    $origBytes = [System.IO.File]::ReadAllBytes($srcPath)
+    $origText  = $cp949.GetString($origBytes)
+    $lines     = $origText.Split(@("`r`n"), [System.StringSplitOptions]::None)
+
+    $ms = New-Object System.IO.MemoryStream
+    $changed = $false
+    $inDisc = $false
+    for ($idx = 0; $idx -lt $lines.Count; $idx++) {
+        $line = $lines[$idx]
+        $handled = $false
+
+        # Handle Discription <...> blocks (single-line or multi-line)
+        if (-not $inDisc -and $line -match '^(?i)(\s*Discription\s*<)(.*)$') {
+            $pre = $Matches[1]
+            $rest = $Matches[2]
+            $closeIdx = $rest.IndexOf('>')
+            if ($closeIdx -ge 0) {
+                $inner = $rest.Substring(0, $closeIdx)
+                $suf   = $rest.Substring($closeIdx)
+                $trimInner = $inner.Trim()
+                if ($discMap.ContainsKey($trimInner)) {
+                    $bPre = $cp949.GetBytes($pre)
+                    $bTxt = $cp936Safe.GetBytes($discMap[$trimInner])
+                    $bSuf = $cp949.GetBytes($suf)
+                    $ms.Write($bPre, 0, $bPre.Length)
+                    $ms.Write($bTxt, 0, $bTxt.Length)
+                    $ms.Write($bSuf, 0, $bSuf.Length)
+                    $changed = $true; $handled = $true; $totalDiscReplaced++
+                }
+            } else {
+                $inDisc = $true
+                $trimRest = $rest.Trim()
+                if ($discMap.ContainsKey($trimRest)) {
+                    $bPre = $cp949.GetBytes($pre)
+                    $bTxt = $cp936Safe.GetBytes($discMap[$trimRest])
+                    $ms.Write($bPre, 0, $bPre.Length)
+                    $ms.Write($bTxt, 0, $bTxt.Length)
+                    $changed = $true; $handled = $true; $totalDiscReplaced++
+                }
+            }
+        } elseif ($inDisc) {
+            $closeIdx = $line.IndexOf('>')
+            if ($closeIdx -ge 0) {
+                $inDisc = $false
+                $inner = $line.Substring(0, $closeIdx)
+                $suf   = $line.Substring($closeIdx)
+                $lead  = if ($inner -match '^(\s*)') { $Matches[1] } else { '' }
+                $trimInner = $inner.Trim()
+                if ($discMap.ContainsKey($trimInner)) {
+                    $bPre = $cp949.GetBytes($lead)
+                    $bTxt = $cp936Safe.GetBytes($discMap[$trimInner])
+                    $bSuf = $cp949.GetBytes($suf)
+                    $ms.Write($bPre, 0, $bPre.Length)
+                    $ms.Write($bTxt, 0, $bTxt.Length)
+                    $ms.Write($bSuf, 0, $bSuf.Length)
+                    $changed = $true; $handled = $true; $totalDiscReplaced++
+                }
+            } else {
+                $lead = if ($line -match '^(\s*)') { $Matches[1] } else { '' }
+                $trimLine = $line.Trim()
+                if ($discMap.ContainsKey($trimLine)) {
+                    $bPre = $cp949.GetBytes($lead)
+                    $bTxt = $cp936Safe.GetBytes($discMap[$trimLine])
+                    $ms.Write($bPre, 0, $bPre.Length)
+                    $ms.Write($bTxt, 0, $bTxt.Length)
+                    $changed = $true; $handled = $true; $totalDiscReplaced++
+                }
+            }
+        }
+
+        if (-not $handled) {
+            $m = if ($line -notmatch '^\s*//') { $cmdRegex.Match($line) } else { [System.Text.RegularExpressions.Match]::Empty }
+            if ($m.Success -and $m.Groups[2].Value -match '[\uAC00-\uD7A3]') {
+                $kr = $m.Groups[2].Value
+                if ($smMap.ContainsKey($kr)) {
+                    $zhLine = $smMap[$kr]
+                    if ($m.Groups[1].Value -match '(?i)^\s*add\s+talk\(' -and $zhLine.EndsWith('。')) {
+                        $zhLine = $zhLine.Substring(0, $zhLine.Length - 1)
+                    }
+                    $bPre = $cp949.GetBytes($m.Groups[1].Value + '"')
+                    $bTxt = $cp936Safe.GetBytes($zhLine)
+                    $bSuf = $cp949.GetBytes('"' + $m.Groups[3].Value)
+                    $ms.Write($bPre, 0, $bPre.Length)
+                    $ms.Write($bTxt, 0, $bTxt.Length)
+                    $ms.Write($bSuf, 0, $bSuf.Length)
+                    $changed = $true
+                    $totalReplacedLines++
+                } else {
+                    $bLine = $cp949.GetBytes($line)
+                    $ms.Write($bLine, 0, $bLine.Length)
+                    $totalUntranslatedLines++
+                }
+            } else {
+                $bLine = $cp949.GetBytes($line)
+                $ms.Write($bLine, 0, $bLine.Length)
+            }
+        }
+        if ($idx -lt $lines.Count - 1) {
+            $ms.WriteByte(0x0D)
+            $ms.WriteByte(0x0A)
+        }
+    }
+    if ($changed) {
+        [System.IO.File]::WriteAllBytes((Join-Path $outData $f.Name), $ms.ToArray())
+        $rebuiltFiles++
+    }
+    $ms.Dispose()
+}
+Write-Host "[OK] Rebuilt $rebuiltFiles .sm files ($totalReplacedLines dialogue + $totalDiscReplaced NPC hover lines translated, $totalUntranslatedLines remaining)"
+
+# ============================================================================
+# 2b. Merge plain-text Credits/Bonus/Title .sm files & Shop descriptions
+# ============================================================================
+$plainSrc = Join-Path $chunkDir "plain_chunk_01.tsv"
+$plainTr  = Join-Path $transDir "plain_chunk_01.tsv"
+$plainMap = @{}
+if ((Test-Path $plainSrc) -and (Test-Path $plainTr)) {
+    $tMap = @{}
+    foreach ($tl in (Get-Content $plainTr -Encoding UTF8 | Where-Object { $_ })) {
+        $p = $tl -split "`t", 2
+        if ($p.Count -eq 2 -and $p[1].Length -gt 0) { $tMap[$p[0].Trim()] = $p[1] }
+    }
+    foreach ($sl in (Get-Content $plainSrc -Encoding UTF8 | Where-Object { $_ })) {
+        $p = $sl -split "`t", 2
+        if ($p.Count -eq 2 -and $tMap.ContainsKey($p[0].Trim())) {
+            $plainMap[$p[1]] = Sanitize-GBK $tMap[$p[0].Trim()]
+        }
+    }
+}
+$plainFiles = @('staff0.sm','byulbram.sm','SMGAL.SM','LOGO.SM','PROLOG1.SM','PROLOG2.SM','title.sm','TITLE0.SM','title1.sm','title2.sm','title3.sm','title4.sm','TITLE5.SM','title6.sm','title7.sm','title8.sm','title9.sm','title10.sm','title11.sm','title12.sm','title13.sm')
+$plainRebuilt = 0
+foreach ($fn in $plainFiles) {
+    $srcPath = Join-Path $GameDir "backup_orig_sm\$fn"
+    if (-not (Test-Path $srcPath)) { $srcPath = Join-Path $GameDir "data\$fn" }
+    if (-not (Test-Path $srcPath)) { continue }
+    $origText = $cp949.GetString([System.IO.File]::ReadAllBytes($srcPath))
+    $lines = $origText.Split(@("`r`n"), [System.StringSplitOptions]::None)
+    $ms = New-Object System.IO.MemoryStream
+    $changed = $false
+    for ($idx = 0; $idx -lt $lines.Count; $idx++) {
+        $line = $lines[$idx]
+        if ($plainMap.ContainsKey($line)) {
+            $bTxt = $cp936Safe.GetBytes($plainMap[$line])
+            $ms.Write($bTxt, 0, $bTxt.Length)
+            $changed = $true
+        } else {
+            $bLine = $cp949.GetBytes($line)
+            $ms.Write($bLine, 0, $bLine.Length)
+        }
+        if ($idx -lt $lines.Count - 1) { $ms.WriteByte(0x0D); $ms.WriteByte(0x0A) }
+    }
+    if ($changed) {
+        [System.IO.File]::WriteAllBytes((Join-Path $outData $fn), $ms.ToArray())
+        $plainRebuilt++
+    }
+    $ms.Dispose()
+}
+
+$shopSrc = Join-Path $chunkDir "shop_chunk_01.tsv"
+$shopTr  = Join-Path $transDir "shop_chunk_01.tsv"
+$shopMap = @{}
+if ((Test-Path $shopSrc) -and (Test-Path $shopTr)) {
+    $tMap = @{}
+    foreach ($tl in (Get-Content $shopTr -Encoding UTF8 | Where-Object { $_ })) {
+        $p = $tl -split "`t", 2
+        if ($p.Count -eq 2 -and $p[1].Length -gt 0) { $tMap[$p[0].Trim()] = $p[1] }
+    }
+    foreach ($sl in (Get-Content $shopSrc -Encoding UTF8 | Where-Object { $_ })) {
+        $p = $sl -split "`t", 2
+        if ($p.Count -eq 2 -and $tMap.ContainsKey($p[0].Trim())) {
+            $shopMap[$p[1]] = Sanitize-GBK $tMap[$p[0].Trim()]
+        }
+    }
+}
+$shopRebuilt = 0
+$shopDir = if (Test-Path (Join-Path $GameDir "backup_orig_sm")) { Join-Path $GameDir "backup_orig_sm" } else { Join-Path $GameDir "data" }
+foreach ($f in (Get-ChildItem $shopDir -Filter "*.sm" | Where-Object { $_.Name -match '(?i)-(foo|ite|wep)\d\.sm$|^item|^village' })) {
+    $origText = $cp949.GetString([System.IO.File]::ReadAllBytes($f.FullName))
+    $lines = $origText.Split(@("`r`n"), [System.StringSplitOptions]::None)
+    $ms = New-Object System.IO.MemoryStream
+    $changed = $false
+    for ($idx = 0; $idx -lt $lines.Count; $idx++) {
+        $line = $lines[$idx]
+        if ($line -match '^(\s{4,})(\S.*)$' -and $line -notmatch "^\s*'" -and $shopMap.ContainsKey($Matches[2].Trim())) {
+            $bPre = $cp949.GetBytes($Matches[1])
+            $bTxt = $cp936Safe.GetBytes($shopMap[$Matches[2].Trim()])
+            $ms.Write($bPre, 0, $bPre.Length)
+            $ms.Write($bTxt, 0, $bTxt.Length)
+            $changed = $true
+        } else {
+            $bLine = $cp949.GetBytes($line)
+            $ms.Write($bLine, 0, $bLine.Length)
+        }
+        if ($idx -lt $lines.Count - 1) { $ms.WriteByte(0x0D); $ms.WriteByte(0x0A) }
+    }
+    if ($changed) {
+        [System.IO.File]::WriteAllBytes((Join-Path $outData $f.Name), $ms.ToArray())
+        $shopRebuilt++
+    }
+    $ms.Dispose()
+}
+Write-Host "[OK] Rebuilt $plainRebuilt plain-text Credits/Bonus .sm files and $shopRebuilt shop .sm files"
+
+# ============================================================================
+# 3. Stage DLLs, WAV fix script, and install/uninstall batch scripts
+# ============================================================================
+Copy-Item (Join-Path $repoRoot "build\gloria_hook\version.dll") (Join-Path $outDir "version.dll") -Force
+Copy-Item (Join-Path $repoRoot "build\gloria_ddraw\ddraw.dll")  (Join-Path $outDir "ddraw.dll")   -Force
+Copy-Item (Join-Path $repoRoot "tools\fix_wav_filenames.ps1")   (Join-Path $outDir "fix_wav_filenames.ps1") -Force
+$fontSrc = Join-Path $repoRoot "assets\LXGWWenKaiMonoGBScreen.ttf"
+$licSrc  = Join-Path $repoRoot "assets\LXGWWenKai_OFL.txt"
+if (Test-Path $fontSrc) {
+    Copy-Item $fontSrc (Join-Path $outData "gloria_font.ttf") -Force
+    if (Test-Path $licSrc) { Copy-Item $licSrc (Join-Path $outData "gloria_font_OFL.txt") -Force }
+}
+
+$installBat = @'
+@echo off
+setlocal
+set "TARGET="
+if not "%~1"=="" set "TARGET=%~1"
+if not defined TARGET if exist "%~dp0hergloria.exe" set "TARGET=%~dp0"
+if not defined TARGET if exist "C:\Program Files (x86)\hergloria\hergloria.exe" set "TARGET=C:\Program Files (x86)\hergloria"
+if not defined TARGET if exist "C:\Program Files\hergloria\hergloria.exe" set "TARGET=C:\Program Files\hergloria"
+if not defined TARGET (
+    echo hergloria.exe was not found in the default folder.
+    set /p "TARGET=Please enter or drag your hergloria game folder path here: "
+)
+if "%TARGET:~-1%"=="\" set "TARGET=%TARGET:~0,-1%"
+if not exist "%TARGET%\hergloria.exe" (
+    echo [ERROR] hergloria.exe not found in "%TARGET%"
+    pause
+    exit /b 1
+)
+
+echo [1/4] Backing up original scripts (first install only)...
+if not exist "%TARGET%\backup_orig_sm" (
+    mkdir "%TARGET%\backup_orig_sm" 2>nul
+    if errorlevel 1 (
+        echo [ERROR] Permission denied. Please right-click install_patch.bat and choose "Run as administrator".
+        pause
+        exit /b 1
+    )
+    xcopy /y /q "%TARGET%\data\*.sm" "%TARGET%\backup_orig_sm\" >nul
+    if exist "%TARGET%\data\prologue.sm.orig.bak" (
+        copy /y "%TARGET%\data\prologue.sm.orig.bak" "%TARGET%\backup_orig_sm\prologue.sm" >nul
+    )
+)
+
+echo [2/4] Installing No-CD + Windows 10/11 DirectDraw + Chinese hook DLLs...
+del /f /q "%TARGET%\ddraw.ini" 2>nul
+copy /y "%~dp0version.dll" "%TARGET%\version.dll" >nul
+copy /y "%~dp0ddraw.dll"   "%TARGET%\ddraw.dll"   >nul
+
+echo [3/4] Installing Chinese scripts, localized images, and UI dictionary...
+xcopy /y /q "%~dp0data\*" "%TARGET%\data\" >nul
+
+echo [4/4] Installing CD3 BGM tracks (if present) and normalizing Korean WAV filenames...
+if exist "%~dp0..\music\track02.wav" (
+    if not exist "%TARGET%\music" mkdir "%TARGET%\music"
+    xcopy /y /q /d "%~dp0..\music\track*.wav" "%TARGET%\music\" >nul
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0fix_wav_filenames.ps1" -GameDir "%TARGET%"
+
+echo.
+echo [DONE] Full Chinese + No-CD + BGM patch installed to "%TARGET%"!
+echo Run "%TARGET%\hergloria.exe" directly (works on zh-CN / ja-JP / en-US / ko-KR Windows, no Locale Emulator required).
+echo Tip: Drag border/Maximize to scale; press Alt+Enter for borderless fullscreen.
+pause
+'@
+[System.IO.File]::WriteAllText((Join-Path $outDir "install_patch.bat"), $installBat, [System.Text.Encoding]::ASCII)
+
+$uninstallBat = @'
+@echo off
+setlocal
+set "TARGET="
+if not "%~1"=="" set "TARGET=%~1"
+if not defined TARGET if exist "%~dp0hergloria.exe" set "TARGET=%~dp0"
+if not defined TARGET if exist "C:\Program Files (x86)\hergloria\hergloria.exe" set "TARGET=C:\Program Files (x86)\hergloria"
+if not defined TARGET (
+    set /p "TARGET=Please enter your hergloria game folder path: "
+)
+if "%TARGET:~-1%"=="\" set "TARGET=%TARGET:~0,-1%"
+if exist "%TARGET%\backup_orig_sm\prologue.sm" (
+    xcopy /y /q "%TARGET%\backup_orig_sm\*.sm" "%TARGET%\data\" >nul
+    rmdir /s /q "%TARGET%\backup_orig_sm"
+)
+del /f /q "%TARGET%\version.dll" "%TARGET%\ddraw.dll" "%TARGET%\ddraw.ini" "%TARGET%\data\ui_zh_cn.tsv" "%TARGET%\data\gloria_font.ttf" "%TARGET%\data\gloria_font_OFL.txt" 2>nul
+echo [OK] Patch removed and original scripts restored.
+pause
+'@
+[System.IO.File]::WriteAllText((Join-Path $outDir "uninstall_patch.bat"), $uninstallBat, [System.Text.Encoding]::ASCII)
+
+Write-Host "[OK] Full patch staged at $outDir"
