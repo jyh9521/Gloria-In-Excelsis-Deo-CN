@@ -868,48 +868,6 @@ static bool ApplyVerifiedPatches() {
     DWORD relLoadOpt = reinterpret_cast<DWORD>(&Trampoline_SafeLoadOption) - (0x0052043C + 5);
     memcpy(rep_loadopt + 1, &relLoadOpt, 4);
 
-    // Left-align full-width bottom dialogue box (0x004B8652: x = 24)
-    static const BYTE exp_dlgx1[] = {
-        0x81, 0xEA, 0xC8, 0x00, 0x00, 0x00, 0x2B, 0xD0, 0xD1, 0xFA,
-        0x79, 0x03, 0x83, 0xD2, 0x00, 0x83, 0xC2, 0x14
-    };
-    static const BYTE rep_dlgx1[] = {
-        0xBA, 0x18, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90,
-        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
-    };
-
-    // Left-align face-avatar dialogue box right next to avatar (0x004B892E: x = 120)
-    static const BYTE exp_dlgx2[] = {
-        0x83, 0xEA, 0x78, 0x2B, 0xD0, 0xD1, 0xFA, 0x79, 0x03, 0x83,
-        0xD2, 0x00, 0x83, 0xC2, 0x78
-    };
-    static const BYTE rep_dlgx2[] = {
-        0xBA, 0x78, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90,
-        0x90, 0x90, 0x90, 0x90, 0x90
-    };
-
-    // Left-align right-side portrait / top dialogue box (0x004B8C08: x = 24)
-    static const BYTE exp_dlgx3[] = {
-        0x50, 0xA1, 0x3C, 0x1B, 0x54, 0x00, 0x0F, 0xBF, 0x00, 0x5A,
-        0x2B, 0xC2, 0xD1, 0xF8, 0x79, 0x03, 0x83, 0xD0, 0x00
-    };
-    static const BYTE rep_dlgx3[] = {
-        0xB8, 0x18, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90,
-        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
-    };
-
-    // Top-align dialogue box lines (0x0053E37C: {40, 30, 20, 10, 0} -> {2, 2, 2, 2, 0})
-    static const BYTE exp_dlgy[] = {
-        0x28, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00, 0x00,
-        0x14, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00
-    };
-    static const BYTE rep_dlgy[] = {
-        0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
-        0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00
-    };
-
     // Center-align all TMenu items (0x0051D58B: call 0x0051D00C)
     static const BYTE exp_menuc[] = { 0xE8, 0x7C, 0xFA, 0xFF, 0xFF };
     BYTE rep_menuc[5] = { 0xE8, 0, 0, 0, 0 };
@@ -926,16 +884,12 @@ static bool ApplyVerifiedPatches() {
         { "Compat_NoAltKeyAbort",    0x0047C225, sizeof(exp_altkey),  exp_altkey,  rep_altkey  },
         { "NoCD_BypassCD2Check",     0x0047E28B, sizeof(exp_nocd),    exp_nocd,    rep_nocd    },
         { "Font_DisableBitmapCfg",   0x0047E2DA, sizeof(exp_cfgfont), exp_cfgfont, rep_cfgfont },
-        { "UX_DialogLeftAlignFull",  0x004B8652, sizeof(exp_dlgx1),   exp_dlgx1,   rep_dlgx1   },
-        { "UX_DialogLeftAlignFace",  0x004B892E, sizeof(exp_dlgx2),   exp_dlgx2,   rep_dlgx2   },
-        { "UX_DialogLeftAlignRight", 0x004B8C08, sizeof(exp_dlgx3),   exp_dlgx3,   rep_dlgx3   },
         { "Font_ForceGDI_Large",     0x0051D038, sizeof(exp_gdi_lg),  exp_gdi_lg,  rep_gdi_lg  },
         { "Font_ForceGDI_Small",     0x0051D1A0, sizeof(exp_gdi_sm),  exp_gdi_sm,  rep_gdi_sm  },
         { "UX_MenuCenterItems",      0x0051D58B, sizeof(exp_menuc),   exp_menuc,   rep_menuc   },
         { "UX_OptionMenuCapture",    0x0051FC22, sizeof(exp_optch),   exp_optch,   rep_optch   },
         { "Compat_SafeLoadOption",   0x0052043C, sizeof(exp_loadopt), exp_loadopt, rep_loadopt },
         { "UX_OptionMenuStayLoop",   0x00520BB3, sizeof(exp_optloop), exp_optloop, rep_optloop },
-        { "UX_DialogTopAlignTable",  0x0053E37C, sizeof(exp_dlgy),    exp_dlgy,    rep_dlgy    },
     };
 
     for (const auto& p : patches) {
