@@ -75,6 +75,7 @@ function Sanitize-GBK([string]$s) {
     # Idempotent: committed catalogs are re-sanitized on every build, so a lone '—' becomes '——' exactly once
     $s = $s.Replace('"', '”').Replace('♪', '～').Replace('・', '·').Replace('•', '·').Replace('–', '-')
     $s = [regex]::Replace($s, '(?<!—)—(?!—)', '——')
+    $s = [regex]::Replace($s, '—{3,}', '——')
     # Replace any remaining non-GBK char safely
     $sb = New-Object System.Text.StringBuilder
     foreach ($ch in $s.ToCharArray()) {
@@ -321,7 +322,47 @@ Write-Catalog (Join-Path $localeDir "disc_zh_cn.tsv") $discMap
 Write-Host "[OK] Loaded $($discMap.Count) NPC hover Discription translations"
 
 # Rebuild all .sm files (prefer backup_orig_sm\ when patch was already installed!)
-$cmdRegex = [regex]'^(\s*(?:talk|add talk|대사준비|add monologue|direct hangul ex|direct hangul2|direct hangul|print hangul|String\.Add)\s*\([^"]*)"([^"]+)"(.*)$'
+# The prefix skips bracketed expressions such as [get number("<Korean name>")]: those names are lookup keys
+# and must stay Korean, the text to translate is the first quoted string outside brackets.
+$cmdRegex = [regex]'^(\s*(?<cmd>talk|add talk|대사준비|add monologue|direct hangul ex|direct hangul2|direct hangul|print hangul|String\.Add)\s*\((?:[^"\[]|\[[^\]]*\])*)"([^"]+)"(.*)$'
+$dlgCmdRegex = [regex]'^\s*(talk|add talk|대사준비|add monologue)\s*\('
+
+# Story lines: a full sentence that ends a message block must end with a full stop.
+# - add talk (a player choice, spoken as one line) always ends a block
+# - talk / 대사준비 / add monologue end a block when the next statement is not the same command;
+#   a line followed by the same command is a sentence wrapped onto the next line and stays as is
+function Complete-Sentence([string]$cmd, [string]$zh, [string[]]$lines, [int]$idx) {
+    if ($cmd -notin @('talk', 'add talk', '대사준비', 'add monologue')) { return $zh }
+    $t = $zh.TrimEnd()
+    if ($t.Length -eq 0) { return $zh }
+    $endsBlock = $true
+    if ($cmd -ne 'add talk') {
+        for ($j = $idx + 1; $j -lt $lines.Count; $j++) {
+            $nx = $lines[$j].Trim()
+            if ($nx.Length -eq 0 -or $nx.StartsWith('//')) { continue }
+            $nm = $dlgCmdRegex.Match($nx)
+            $endsBlock = -not ($nm.Success -and $nm.Groups[1].Value -eq $cmd)
+            break
+        }
+    }
+    if (-not $endsBlock) { return $zh }
+    $last = $t[$t.Length - 1]
+    if ($last -eq [char]0xFF0C) { return $t.Substring(0, $t.Length - 1) + '。' }   # trailing '，'
+    if ([int]$last -ge 0x4E00 -and [int]$last -le 0x9FFF) { return $t + '。' }
+    return $zh
+}
+
+# Split keeping each line's own terminator (a few original scripts mix bare LF into CRLF files)
+function Split-Lines([string]$text) {
+    $parts = [regex]::Split($text, '(\r?\n)')
+    $ls = New-Object System.Collections.Generic.List[string]
+    $ss = New-Object System.Collections.Generic.List[string]
+    for ($k = 0; $k -lt $parts.Count; $k += 2) {
+        $ls.Add($parts[$k])
+        $ss.Add($(if ($k + 1 -lt $parts.Count) { $parts[$k + 1] } else { '' }))
+    }
+    return @($ls.ToArray(), $ss.ToArray())
+}
 $smSourceDir = if (Test-Path (Join-Path $GameDir "backup_orig_sm")) { Join-Path $GameDir "backup_orig_sm" } else { Join-Path $GameDir "data" }
 $origSmFiles = Get-ChildItem (Join-Path $smSourceDir "*.sm") | Sort-Object Name
 $rebuiltFiles = 0
@@ -336,7 +377,7 @@ foreach ($f in $origSmFiles) {
 
     $origBytes = [System.IO.File]::ReadAllBytes($srcPath)
     $origText  = $cp949.GetString($origBytes)
-    $lines     = $origText.Split(@("`r`n"), [System.StringSplitOptions]::None)
+    $lines, $seps = Split-Lines $origText
 
     $ms = New-Object System.IO.MemoryStream
     $changed = $false
@@ -409,10 +450,7 @@ foreach ($f in $origSmFiles) {
             if ($m.Success -and $m.Groups[2].Value -match '[\uAC00-\uD7A3]') {
                 $kr = $m.Groups[2].Value
                 if ($smMap.ContainsKey($kr)) {
-                    $zhLine = $smMap[$kr]
-                    if ($m.Groups[1].Value -match '(?i)^\s*add\s+talk\(' -and $zhLine.EndsWith('。')) {
-                        $zhLine = $zhLine.Substring(0, $zhLine.Length - 1)
-                    }
+                    $zhLine = Complete-Sentence $m.Groups['cmd'].Value $smMap[$kr] $lines $idx
                     $bPre = $cp949.GetBytes($m.Groups[1].Value + '"')
                     $bTxt = $cp936Safe.GetBytes($zhLine)
                     $bSuf = $cp949.GetBytes('"' + $m.Groups[3].Value)
@@ -431,10 +469,7 @@ foreach ($f in $origSmFiles) {
                 $ms.Write($bLine, 0, $bLine.Length)
             }
         }
-        if ($idx -lt $lines.Count - 1) {
-            $ms.WriteByte(0x0D)
-            $ms.WriteByte(0x0A)
-        }
+        $bSep = $cp949.GetBytes($seps[$idx]); $ms.Write($bSep, 0, $bSep.Length)
     }
     if ($changed) {
         [System.IO.File]::WriteAllBytes((Join-Path $outData $f.Name), $ms.ToArray())
@@ -471,7 +506,7 @@ foreach ($fn in $plainFiles) {
     if (-not (Test-Path $srcPath)) { $srcPath = Join-Path $GameDir "data\$fn" }
     if (-not (Test-Path $srcPath)) { continue }
     $origText = $cp949.GetString([System.IO.File]::ReadAllBytes($srcPath))
-    $lines = $origText.Split(@("`r`n"), [System.StringSplitOptions]::None)
+    $lines, $seps = Split-Lines $origText
     $ms = New-Object System.IO.MemoryStream
     $changed = $false
     for ($idx = 0; $idx -lt $lines.Count; $idx++) {
@@ -484,7 +519,7 @@ foreach ($fn in $plainFiles) {
             $bLine = $cp949.GetBytes($line)
             $ms.Write($bLine, 0, $bLine.Length)
         }
-        if ($idx -lt $lines.Count - 1) { $ms.WriteByte(0x0D); $ms.WriteByte(0x0A) }
+        $bSep = $cp949.GetBytes($seps[$idx]); $ms.Write($bSep, 0, $bSep.Length)
     }
     if ($changed) {
         [System.IO.File]::WriteAllBytes((Join-Path $outData $fn), $ms.ToArray())
@@ -514,7 +549,7 @@ $shopRebuilt = 0
 $shopDir = if (Test-Path (Join-Path $GameDir "backup_orig_sm")) { Join-Path $GameDir "backup_orig_sm" } else { Join-Path $GameDir "data" }
 foreach ($f in (Get-ChildItem $shopDir -Filter "*.sm" | Where-Object { $_.Name -match '(?i)-(foo|ite|wep)\d\.sm$|^item|^village' })) {
     $origText = $cp949.GetString([System.IO.File]::ReadAllBytes($f.FullName))
-    $lines = $origText.Split(@("`r`n"), [System.StringSplitOptions]::None)
+    $lines, $seps = Split-Lines $origText
     $ms = New-Object System.IO.MemoryStream
     $changed = $false
     for ($idx = 0; $idx -lt $lines.Count; $idx++) {
@@ -529,7 +564,7 @@ foreach ($f in (Get-ChildItem $shopDir -Filter "*.sm" | Where-Object { $_.Name -
             $bLine = $cp949.GetBytes($line)
             $ms.Write($bLine, 0, $bLine.Length)
         }
-        if ($idx -lt $lines.Count - 1) { $ms.WriteByte(0x0D); $ms.WriteByte(0x0A) }
+        $bSep = $cp949.GetBytes($seps[$idx]); $ms.Write($bSep, 0, $bSep.Length)
     }
     if ($changed) {
         [System.IO.File]::WriteAllBytes((Join-Path $outData $f.Name), $ms.ToArray())
