@@ -596,7 +596,9 @@ static BOOL WINAPI Hook_ExtTextOutA(
         SetTextColor(hdc, origCol);
         SetBkMode(hdc, oldBk);
     }
-    return ExtTextOutW(hdc, x, y, options, lprect, w.data(), static_cast<UINT>(w.size()), lpDx);
+    // lpDx holds one advance per ANSI *byte*; it does not match the UTF-16 (possibly translated) text.
+    (void)lpDx;
+    return ExtTextOutW(hdc, x, y, options & ~ETO_PDY, lprect, w.data(), static_cast<UINT>(w.size()), nullptr);
 }
 
 static BOOL WINAPI Hook_GetTextExtentPoint32A(HDC hdc, LPCSTR lpString, int c, LPSIZE psizl) {
@@ -975,17 +977,44 @@ static void InitGloriaHook() {
     // Hook SMSound.dll!mmioOpenA (IAT RVA 0x0004365C) so Korean CP949 WAV filenames work on any OS locale
     HMODULE hSm = GetModuleHandleA("SMSound.dll");
     if (hSm) {
+        // Only patch when the slot really holds winmm!mmioOpenA (guards against other SMSound.dll builds)
         DWORD smIatVa = reinterpret_cast<DWORD>(hSm) + 0x0004365C;
-        bool okSm = PatchIATSlot(smIatVa, reinterpret_cast<void*>(&Hook_mmioOpenA));
-        LogMsg("[%s] SMSound.dll!mmioOpenA IAT slot 0x%08lX", okSm ? "OK" : "ERR", smIatVa);
+        HMODULE hWinmm = GetModuleHandleA("winmm.dll");
+        FARPROC realMmio = hWinmm ? GetProcAddress(hWinmm, "mmioOpenA") : nullptr;
+        MEMORY_BASIC_INFORMATION mbi = {};
+        bool readable = VirtualQuery(reinterpret_cast<LPCVOID>(smIatVa), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+                        mbi.State == MEM_COMMIT && mbi.AllocationBase == hSm;
+        // Known build: SMSound.dll is 304,640 bytes (manifest/inputs.json). Compatibility shims may
+        // redirect the slot, so accept either the exact winmm pointer or the verified file size.
+        bool knownBuild = false;
+        wchar_t smPath[MAX_PATH] = {};
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (GetModuleFileNameW(hSm, smPath, MAX_PATH) &&
+            GetFileAttributesExW(smPath, GetFileExInfoStandard, &fad)) {
+            knownBuild = (fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 304640);
+        }
+        if (readable && ((realMmio && *reinterpret_cast<FARPROC*>(smIatVa) == realMmio) || knownBuild)) {
+            bool okSm = PatchIATSlot(smIatVa, reinterpret_cast<void*>(&Hook_mmioOpenA));
+            LogMsg("[%s] SMSound.dll!mmioOpenA IAT slot 0x%08lX", okSm ? "OK" : "ERR", smIatVa);
+        } else {
+            LogMsg("[SKIP] SMSound.dll IAT slot 0x%08lX does not hold mmioOpenA (unsupported SMSound.dll?)", smIatVa);
+        }
+    } else {
+        LogMsg("[SKIP] SMSound.dll not loaded at init; Korean voice filenames rely on fix_wav_filenames.ps1");
     }
 }
 
-BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
         InitGloriaHook();
     } else if (fdwReason == DLL_PROCESS_DETACH) {
+        if (lpReserved != nullptr) {
+            // Process is terminating: other threads are gone and the OS reclaims MCI/font resources.
+            // Calling into MCI here (under the loader lock) can deadlock and leave a zombie process.
+            if (g_log) { fclose(g_log); g_log = nullptr; }
+            return TRUE;
+        }
         if (g_currentBgmTrack > 0) {
             mciSendStringW(L"close gloria_bgm", nullptr, 0, nullptr);
         }
