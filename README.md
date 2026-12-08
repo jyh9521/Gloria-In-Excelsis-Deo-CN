@@ -20,7 +20,7 @@
 
 ## 从源码构建
 
-前置依赖：Windows + PowerShell 7（`pwsh`）+ Visual Studio 2022 Build Tools（x86 MSVC `cl.exe`）。以下命令均在仓库根目录执行：
+前置依赖：Windows + PowerShell 7（`pwsh`）+ Visual Studio 2019/2022 任意版本（需“使用 C++ 的桌面开发”工作负载，脚本通过 `vswhere` 自动定位；也可用环境变量 `GLORIA_VCVARSALL` 指定 `vcvarsall.bat`）。以下命令均在仓库根目录执行：
 
 ```powershell
 # 1. 编译自研 16 位 DirectDraw 兼容层与免 CD/中文 Hook DLL
@@ -30,11 +30,16 @@ pwsh -File src\gloria_hook\build.ps1
 # 2. （可选）从原版 CD3 镜像提取 23 首 BGM 到 build\music\
 pwsh -File tools\extract_cd3_bgm.ps1
 
-# 3. 合并翻译并生成完整补丁包到 build\full_patch\
-pwsh -File tools\build_full_patch.ps1
+# 3. 校验原版 exe、合并译文、生成本地化图片与完整补丁包到 build\full_patch\
+pwsh -File tools\build_full_patch.ps1 -GameDir "C:\Program Files (x86)\hergloria"
 ```
 
-安装到默认目录 `C:\Program Files (x86)\hergloria`：右键以管理员身份运行 `build\full_patch\install_patch.bat`（首次安装会自动备份原版 `.sm` 脚本至 `backup_orig_sm\`）。卸载还原请以管理员身份运行 `build\full_patch\uninstall_patch.bat`。
+- 译文以仓库内 `locales/zh-CN/*.tsv` 为准，干净 clone 无需 `work/` 即可构建；本地 `work/translated` 存在时只做增量覆盖，并把合并结果写回 `locales`。
+- `build\music` 存在时会一并打进 `build\full_patch\music\`（仅供本机安装，请勿分发版权音轨）。
+
+安装：把 `build\full_patch` 整个文件夹拷给玩家，右键以管理员身份运行 `install_patch.bat`（自动查找游戏目录，也可把游戏目录拖到 bat 上；会校验 exe 版本，首次安装把原版 `.sm` 与被替换的图片备份到 `backup_orig_sm\`、`backup_orig_data\`）。卸载：以管理员身份运行 `uninstall_patch.bat`，还原全部原版脚本与图片。
+
+运行日志：`%TEMP%\gloria_hook.log`（补丁是否生效、各 Hook 是否成功，排查问题先看这里）。
 
 ## 仓库目录与文档导航
 

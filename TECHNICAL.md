@@ -40,7 +40,8 @@
 ### 4. Dual text rendering pipeline & DPI scaling (`verified`)
 - All in-game bitmap-font text passes through exactly two wrappers: `0x0051D00C` (large, size 12) and `0x0051D174` (small, size 8).
 - Both check `[0x0054ADA3]` (custom font flag) and `[0x0054ADB8]` (Korean flag). When `[0x0054ADA3] == 0`, both fall back cleanly to Delphi `TCanvas.TextOut` (`0x0041A8BC`) -> Win32 `gdi32!ExtTextOutA`.
-- On High-DPI Windows displays (125%/150%/200%), Delphi inflates 12pt/8pt font heights to 24–32px, causing overlapping dialogue lines. `Hook_CreateFontIndirectA` normalizes `lfHeight` to 96 DPI and clamps to crisp 14px/12px `NONANTIALIASED_QUALITY` `SimSun` (`GB2312_CHARSET`).
+- On High-DPI Windows displays (125%/150%/200%), Delphi inflates 12pt/8pt font heights to 24–32px, causing overlapping dialogue lines. `Hook_CreateFontIndirectA` normalizes `lfHeight` to 96 DPI and clamps every game font to 14px `ANTIALIASED_QUALITY` `GB2312_CHARSET`, using the bundled private font `data\gloria_font.ttf` (LXGW WenKai Mono GB Screen, SIL OFL 1.1) or `Microsoft YaHei` as fallback.
+- Light text drawn through `ExtTextOutA` / `DrawTextA` gets an 8-way 1px black outline; TMenu items are re-centered (`UX_MenuCenterItems`).
 - Borland Delphi 5 PE sets `OriginalFirstThunk = 0`, so `FirstThunk` holds resolved runtime pointers by `DllMain`; IAT hooks must patch verified exact IAT VAs directly rather than walking `FirstThunk` as name RVAs.
 - Runtime UI dictionary (`data\ui_zh_cn.tsv`) translates `hergloria.exe` Korean strings at GDI measure/draw time without modifying internal keys or risking fixed-buffer overflow.
 
@@ -68,11 +69,24 @@ Target: `hergloria.exe` (SHA-256 `13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4
 | `Font_DisableBitmapCfg` | `0x0047E2DA` | `C6 43 03 01` | `C6 43 03 00` | Set `g_config.useCustomFont = 0` |
 | `Font_ForceGDI_Large` | `0x0051D038` | `74 37` | `EB 37` | Always route large text to GDI `TCanvas.TextOut` |
 | `Font_ForceGDI_Small` | `0x0051D1A0` | `74 37` | `EB 37` | Always route small text to GDI `TCanvas.TextOut` |
+| `UX_MenuCenterItems` | `0x0051D58B` | `E8 7C FA FF FF` | `E8 <rel32>` | Wrap TMenu item draw call to center labels |
+| `UX_OptionMenuCapture` | `0x0051FC22` | `E8 B9 EE FF FF` | `E8 <rel32>` | Capture the Option menu choice |
+| `Compat_SafeLoadOption` | `0x0052043C` | `E8 2F E5 FF FF` | `E8 <rel32>` | After `LoadOption`, reset game mode `[0x0054ADB1]` to title (original bug: saving in-game stores mode 2 in `Option.set` and the next launch crashes) |
+| `UX_OptionMenuStayLoop` | `0x00520BB3` | `E8 5C F0 FF FF` | `E8 <rel32>` | Stay in the Option menu after changing a setting |
 
-All 4 sites are verified against expected bytes before any memory write; mismatch aborts patching cleanly. Rollback: delete `version.dll`, `ddraw.dll`, `ddraw.ini`, and restore `data\prologue.sm`.
+All 15 sites are verified against expected bytes before any memory write; a single mismatch skips every patch and IAT hook (the game then runs unmodified). The `SMSound.dll!mmioOpenA` IAT hook is applied only when the slot holds the real `mmioOpenA` or the DLL is the known 304,640-byte build.
 
-## Open questions (to verify in-game during PoC)
-- Does `cnc-ddraw` + `version.dll` launch `hergloria.exe` to the title screen and into `prologue.sm` cleanly on the user's Windows 10/11 machine?
-- How do Chinese glyph sizes/wrapping look in `direct hangul ex` and `대사준비` dialogue boxes?
-- Do Korean-named `.wav` files fail to play due to CD1's Shift-JIS extraction, and do we need a CP949->Unicode file extractor + `CreateFileA` hook?
-- Do CD2/CD3 contain Red Book CD-Audio tracks that should be supported via `mciSendCommandA` BGM replacement for full No-CD audio?
+Rollback: run `uninstall_patch.bat` (restores `backup_orig_sm\*.sm` and `backup_orig_data\*`, deletes the DLLs, UI dictionary and font).
+
+## Build pipeline notes
+
+- `locales/zh-CN/*.tsv` are the committed translation catalogs and the baseline for every build. `work/translated` (local, not committed) only adds or overrides entries; `tools/build_full_patch.ps1` writes the merged result back, sorted, so a fresh clone can rebuild the full patch without `work/`.
+  - `ui_zh_cn.tsv` (runtime UI dictionary), `scripts_zh_cn.tsv` (`.sm` dialogue), `disc_zh_cn.tsv` (NPC hover `Discription <...>`), `plain_zh_cn.tsv` (credits/title `.sm`), `shop_zh_cn.tsv` (shop descriptions). The last three are created on the first local build that still has `work/`.
+- `build_full_patch.ps1` checks the `hergloria.exe` SHA-256 against the manifest, wipes `build/full_patch`, then calls `build_images.ps1`. Images are always drawn from originals (`work/orig_bmp`, then `<game>\backup_orig_data`, then `<game>\data`), so rebuilding over an installed patch does not stack localized images.
+- `.sm` text is written as GBK (CP936); the game passes the bytes through unchanged and `version.dll` decodes them as CP936 at draw time.
+
+## Known limitations / to verify in-game
+
+- `version.dll` forwards its exports to `C:\Windows\System32\version.dll` (absolute path); Windows installed on another drive is not supported.
+- Opening movie (Indeo 3.2) is skipped, not re-encoded.
+- BGM requires `music\track02.wav`..`track24.wav` extracted from the user's own CD3 image; without it the game is silent.

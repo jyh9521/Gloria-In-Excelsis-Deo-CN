@@ -10,9 +10,11 @@ $origBmpDir  = Join-Path $repoRoot "work\orig_bmp"
 $outData     = Join-Path $repoRoot "build\full_patch\data"
 New-Item -ItemType Directory -Force -Path $assetDir, $outData | Out-Null
 
+# Always draw on ORIGINAL images: work\orig_bmp, then the installer's backup (patch already installed), then data\
 function Resolve-OrigBmp([string]$name) {
-    $p1 = Join-Path $origBmpDir $name
-    if (Test-Path $p1) { return $p1 }
+    foreach ($p in @((Join-Path $origBmpDir $name), (Join-Path $GameDir "backup_orig_data\$name"))) {
+        if (Test-Path $p) { return $p }
+    }
     return (Join-Path $GameDir "data\$name")
 }
 
@@ -353,8 +355,8 @@ if (Test-Path $neto6SrcPath) {
     Write-Host "[OK] Built 24-bit localized neto6.bmp"
 
     # Build neto1.bmp by adding magic-ring glow delta (orig neto1 - orig neto6) onto localized neto6
-    $origN1Path = Join-Path $GameDir "data\neto1.bmp"
-    $origN6Path = Join-Path $GameDir "data\neto6.bmp"
+    $origN1Path = Resolve-OrigBmp "neto1.bmp"
+    $origN6Path = Resolve-OrigBmp "neto6.bmp"
     if ((Test-Path $origN1Path) -and (Test-Path $origN6Path)) {
         $origN1 = New-Object System.Drawing.Bitmap($origN1Path)
         $origN6 = New-Object System.Drawing.Bitmap($origN6Path)
@@ -398,7 +400,7 @@ foreach ($uiCard in @(
 }
 
 # 7. developer.bmp & developer.jpg (replace Korean logo + committee line cleanly)
-$devSrcPath = Join-Path $GameDir "data\developer.bmp"
+$devSrcPath = Resolve-OrigBmp "developer.bmp"
 if (Test-Path $devSrcPath) {
     $devOrig = New-Object System.Drawing.Bitmap($devSrcPath)
     $devOut  = New-Object System.Drawing.Bitmap(640, 480, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
@@ -439,7 +441,7 @@ if (Test-Path $devSrcPath) {
 }
 
 # 8. SWORD.JPG (replace bottom-right Korean logo with Chinese logo)
-$swordSrcPath = Join-Path $GameDir "data\SWORD.JPG"
+$swordSrcPath = Resolve-OrigBmp "SWORD.JPG"
 if (Test-Path $swordSrcPath) {
     $swOrig = New-Object System.Drawing.Bitmap($swordSrcPath)
     $swOut  = New-Object System.Drawing.Bitmap($swOrig.Width, $swOrig.Height, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
@@ -504,7 +506,7 @@ foreach ($tc in $townCards) {
         $im.Dispose()
     } else {
         # Fallback inpaint for KAMILIUM, MATILAD, ZED
-        $origPath = Join-Path $GameDir "data\$($tc.File)"
+        $origPath = Resolve-OrigBmp $tc.File
         $orig = New-Object System.Drawing.Bitmap($origPath)
         $g = [System.Drawing.Graphics]::FromImage($bmp)
         $g.DrawImage($orig, 0, 0, 640, 480)
