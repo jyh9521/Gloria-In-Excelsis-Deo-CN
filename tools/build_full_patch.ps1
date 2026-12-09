@@ -1,6 +1,8 @@
 ﻿param(
     [string]$GameDir = "C:\Program Files (x86)\hergloria",
-    [switch]$SkipHashCheck
+    [switch]$SkipHashCheck,
+    # -Release: build a package for public distribution (never bundles the copyrighted CD3 BGM)
+    [switch]$Release
 )
 $ErrorActionPreference = "Stop"
 [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance)
@@ -695,6 +697,7 @@ Write-Host "[OK] Rebuilt $plainRebuilt plain-text Credits/Bonus .sm files and $s
 Copy-Item (Join-Path $repoRoot "build\gloria_hook\version.dll") (Join-Path $outDir "version.dll") -Force
 Copy-Item (Join-Path $repoRoot "build\gloria_ddraw\ddraw.dll")  (Join-Path $outDir "ddraw.dll")   -Force
 Copy-Item (Join-Path $repoRoot "tools\fix_wav_filenames.ps1")   (Join-Path $outDir "fix_wav_filenames.ps1") -Force
+Copy-Item (Join-Path $repoRoot "tools\extract_cd3_bgm.ps1")     (Join-Path $outDir "extract_cd3_bgm.ps1") -Force
 $fontSrc = Join-Path $repoRoot "assets\LXGWWenKaiMonoGBScreen.ttf"
 $licSrc  = Join-Path $repoRoot "assets\LXGWWenKai_OFL.txt"
 if (Test-Path $fontSrc) {
@@ -704,7 +707,7 @@ if (Test-Path $fontSrc) {
 # BGM extracted by tools\extract_cd3_bgm.ps1 (build\music) is bundled only for local installs;
 # do not redistribute these copyrighted tracks.
 $musicSrc = Join-Path $repoRoot "build\music"
-if (Test-Path (Join-Path $musicSrc "track02.wav")) {
+if (-not $Release -and (Test-Path (Join-Path $musicSrc "track02.wav"))) {
     $musicOut = Join-Path $outDir "music"
     New-Item -ItemType Directory -Force -Path $musicOut | Out-Null
     Copy-Item (Join-Path $musicSrc "track*.wav") $musicOut -Force
@@ -817,6 +820,29 @@ pause
 exit /b 1
 '@
 $installBat = $installBat.Replace("@@EXE_SHA@@", $exeSha)
+
+# Players extract BGM from their own CD3 image (.mds + .mdf) into music\ next to the installer.
+$bgmBat = @'
+@echo off
+setlocal EnableExtensions
+set "MDS=%~1"
+if not defined MDS set /p "MDS=Drag your CD3 image (.mds, with the .mdf beside it) here and press Enter: "
+set "MDS=%MDS:"=%"
+if not exist "%MDS%" (
+    echo [ERROR] File not found: "%MDS%"
+    pause
+    exit /b 1
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0extract_cd3_bgm.ps1" -MdsPath "%MDS%" -OutDir "%~dp0music"
+if errorlevel 1 (
+    echo [ERROR] BGM extraction failed.
+    pause
+    exit /b 1
+)
+echo [DONE] BGM extracted to "%~dp0music". Now run install_patch.bat (or run it again).
+pause
+'@
+Write-Bat (Join-Path $outDir "extract_bgm.bat") $bgmBat
 Write-Bat (Join-Path $outDir "install_patch.bat") $installBat
 
 $uninstallBat = $batFindTarget + @'
