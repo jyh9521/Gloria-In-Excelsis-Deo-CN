@@ -389,10 +389,36 @@ $scriptFixes = @{
     )
     'bairan.sm'   = @(
         @{ Find = 'run script("bai-dun1")'
-           Replace = "clear monologue(1)`r`n      add monologue(1,`"안쪽은 무너져서 막혀 있어..`",255,255,255)`r`n      set monologue(1,0,1,0)" }
+           Replace = "clear monologue(1)`r`n      add monologue(1,`"안쪽은 무너져서 막혀 있어..`",255,255,255)`r`n      set monologue(1,0,1,0)" },
+        @{ Find = 'add tlak(47,'; Replace = 'add talk(47,' }                       # typo: choice 47 never offered
     )
     'dungeon7.sm' = @(
         @{ Find = 'add talk(2,"알겠습니다.. 그럼 약속은 꼭 지켜주세요.")'; Replace = '' }
+    )
+    # Misspelled commands/conditions. The interpreter ignores unknown commands and evaluates an
+    # unknown condition as false, so each typo silently drops a choice, a stat change or a branch.
+    'matilad.sm'  = @(
+        @{ Find = 'add tall(12,'; Replace = 'add talk(12,' }                       # choice 12 never offered
+    )
+    'saphis6.sm'  = @(
+        @{ Find = 'if less then([get var(36)],70)'; Replace = 'if less than([get var(36)],70)' }  # Elphion low-affection branch unreachable
+    )
+    'medivald.sm' = @(
+        @{ Find = 'if not flag is(600)'; Replace = 'if not flag is set(600)' }     # comet rumour shown even after flag 600
+    )
+    'masters.sm'  = @(
+        @{ Find = 'add vat(품위,-3)'; Replace = 'add var(품위,-3)' }                # stat change lost
+    )
+    'dance0.sm'   = @(
+        @{ Find = 'turn perspn('; Replace = 'turn person(' },
+        @{ Find = 'set monolougue('; Replace = 'set monologue(' },                # monologue never shown
+        @{ Find = 'clear monolougue('; Replace = 'clear monologue(' }
+    )
+    'tomb0.sm'    = @(
+        @{ Find = 'scroll lock()'; Replace = 'lock scroll()' }                    # scroll lock never released
+    )
+    'anxid.sm'    = @(
+        @{ Find = 'scroll lock()'; Replace = 'lock scroll()' }
     )
 }
 # Original authoring typos: unbalanced quotes in ~30 dialogue/move lines. The engine shows such
