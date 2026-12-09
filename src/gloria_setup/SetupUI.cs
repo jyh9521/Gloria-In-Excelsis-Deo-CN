@@ -567,15 +567,16 @@ namespace GloriaSetup
             bool sc = shortcutSw.On;
             var th = new Thread(delegate ()
             {
-                string error = null; bool cancelled = false;
+                string error = null, scError = null; bool cancelled = false;
+                var inst = new Installer();
                 try
                 {
-                    var inst = new Installer();
                     inst.Log = s => Ui(delegate { logLines.Add(s.Trim()); if (logLines.Count > 200) logLines.RemoveAt(0); });
                     inst.Stage = s => Ui(delegate { stageTitle = s; });
                     inst.Progress = (s, v) => Ui(delegate { stageDetail = s; progress.Target = v; });
                     inst.Confirm = AskFromWorker;
                     inst.Run(c1, c2, c3, target, patchDir, sc);
+                    scError = inst.ShortcutError;
                 }
                 catch (OperationCanceledException) { cancelled = true; }
                 catch (UnauthorizedAccessException ex) { error = "没有写入权限：" + ex.Message; }
@@ -583,7 +584,11 @@ namespace GloriaSetup
                 Ui(delegate
                 {
                     installing = false;
-                    if (error == null && !cancelled) { installedTo = target; progress.Target = 1; GoTo(2); }
+                    if (error == null && !cancelled)
+                    {
+                        installedTo = target; progress.Target = 1; GoTo(2);
+                        if (scError != null) Dialog("快捷方式没有创建成功", "游戏已经装好，可以直接运行 " + Path.Combine(target, "hergloria.exe") + "。\n原因：" + scError, "好", null, null);
+                    }
                     else
                     {
                         GoTo(0);
