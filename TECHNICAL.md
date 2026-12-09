@@ -58,9 +58,11 @@ Target: `hergloria.exe` (SHA-256 `13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4
 
 | Patch ID | VA | Expected Bytes | Replacement | Purpose |
 |---|---|---|---|---|
+| `NoCD_BgmOptionPause` | `0x00466A78` | `53 8B D8 80 BB` | `E9 <rel32>` | `TMediaPlayer.Pause` (only called by the BGM on/off option, the in-game system menu and save loading): stop the local BGM. Original raises `EMCIDeviceError` when the CD player is not open, aborting e.g. loading a save made with BGM off |
+| `NoCD_BgmOptionResume` | `0x00466B58` | `53 56 51 8B D8` | `E9 <rel32>` | `TMediaPlayer.Resume`: restart the last requested BGM track if the BGM option is on |
 | `Compat_SkipMciCheckOpen` | `0x004663CF` | `75 17` | `EB 17` | Prevent Delphi `TMediaPlayer` `No MCI device open` exception |
 | `NoCD_DisableDriveScan` | `0x004788EC` | `55 8B EC` | `33 C0 C3` | Return 0 from `FindCDDrive` (true No-CD) |
-| `NoCD_HookLocalPlayBGM` | `0x00478A70` | `53 56 83 C4 E8` | `E9 <rel32>` | Redirect `PlayBGM(track)` to local `music\track%02d` player |
+| `NoCD_HookLocalPlayBGM` | `0x00478A70` | `53 56 83 C4 E8` | `E9 <rel32>` | Redirect `PlayBGM(track)` to local `music\track%02d` player; honours the BGM option `[0x0054ADAF]` like the original, `track` outside 1..27 = stop |
 | `Compat_SkipIndeoAVI` | `0x00478CEC` | `55 8B EC` | `C3 90 90` | Skip unplayable 1994 Indeo 3.2 `Opening.avi` |
 | `NoCD_SkipMciNotify` | `0x00478E6C` | `53 56 8B` | `C3 90 90` | Disable legacy MCI `MediaPlayerNotify` polling |
 | `Compat_NoDeactTerminate` | `0x0047C1FE` | `75 0C` | `EB 0C` | Never call `Application.Terminate()` on `FormDeactivate` |
@@ -74,7 +76,7 @@ Target: `hergloria.exe` (SHA-256 `13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4
 | `Compat_SafeLoadOption` | `0x0052043C` | `E8 2F E5 FF FF` | `E8 <rel32>` | After `LoadOption`, reset game mode `[0x0054ADB1]` to title (original bug: saving in-game stores mode 2 in `Option.set` and the next launch crashes) |
 | `UX_OptionMenuStayLoop` | `0x00520BB3` | `E8 5C F0 FF FF` | `E8 <rel32>` | Stay in the Option menu after changing a setting |
 
-All 15 sites are verified against expected bytes before any memory write; a single mismatch skips every patch and IAT hook (the game then runs unmodified). The `SMSound.dll!mmioOpenA` IAT hook is applied only when the slot holds the real `mmioOpenA` or the DLL is the known 304,640-byte build.
+All 17 sites are verified against expected bytes before any memory write; a single mismatch skips every patch and IAT hook (the game then runs unmodified). At load the hook also sets the working directory to the exe folder and creates `savedata\` (the engine uses relative paths and never creates it). The `SMSound.dll!mmioOpenA` IAT hook is applied only when the slot holds the real `mmioOpenA` or the DLL is the known 304,640-byte build.
 
 Rollback: run `uninstall_patch.bat` (restores `backup_orig_sm\*.sm` and `backup_orig_data\*`, deletes the DLLs, UI dictionary and font).
 
@@ -82,7 +84,8 @@ Rollback: run `uninstall_patch.bat` (restores `backup_orig_sm\*.sm` and `backup_
 
 - `locales/zh-CN/*.tsv` are the committed translation catalogs and the baseline for every build. `work/translated` (local, not committed) only adds or overrides entries; `tools/build_full_patch.ps1` writes the merged result back, sorted, so a fresh clone can rebuild the full patch without `work/`.
   - `ui_zh_cn.tsv` (runtime UI dictionary), `scripts_zh_cn.tsv` (`.sm` dialogue), `disc_zh_cn.tsv` (NPC hover `Discription <...>`), `plain_zh_cn.tsv` (credits/title `.sm`), `shop_zh_cn.tsv` (shop descriptions). The last three are created on the first local build that still has `work/`.
-- `build_full_patch.ps1` checks the `hergloria.exe` SHA-256 against the manifest, wipes `build/full_patch`, then calls `build_images.ps1`. Images are always drawn from originals (`work/orig_bmp`, then `<game>\backup_orig_data`, then `<game>\data`), so rebuilding over an installed patch does not stack localized images.
+- `build_full_patch.ps1` checks the `hergloria.exe` SHA-256 against the manifest, wipes `build/full_patch`, then calls `build_images.ps1`. Original `.sm` scripts and images are read from `work/orig_game`, which `tools/extract_orig_game.ps1` extracts from the CD2 image (`Setup_CD2.exe` is an InstallFactory archive: `IFFH` entries, raw deflate) automatically on the first build. Only when no CD2 image is available does it fall back to `<game>\backup_orig_sm` / `backup_orig_data` / `data`, which must then be unpatched.
+- `patch_new_files.txt` lists data files the original game does not have; `install_patch.bat` never backs those up and `uninstall_patch.bat` deletes them.
 - `.sm` text is written as GBK (CP936); the game passes the bytes through unchanged and `version.dll` decodes them as CP936 at draw time.
 
 ## Known limitations / to verify in-game

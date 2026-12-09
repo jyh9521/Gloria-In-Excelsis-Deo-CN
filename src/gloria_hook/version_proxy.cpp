@@ -178,6 +178,19 @@ static bool LookupUiExactOrTrim(const std::string& key, std::wstring& out) {
     return false;
 }
 
+// Both CP949 and GBK are DBCS: a lead byte 0x81..0xFE is followed by a trail byte that may be
+// 0x40..0x7E (e.g. '[' 0x5B, ']' 0x5D). Never treat a trail byte as an ASCII delimiter.
+static inline size_t DbcsCharLen(const std::string& s, size_t i) {
+    return (static_cast<unsigned char>(s[i]) >= 0x81 && i + 1 < s.size()) ? 2 : 1;
+}
+
+static size_t DbcsFind(const std::string& s, char ch, size_t from = 0) {
+    for (size_t i = from; i < s.size(); i += DbcsCharLen(s, i)) {
+        if (s[i] == ch) return i;
+    }
+    return std::string::npos;
+}
+
 static std::wstring TranslateOrDecode(const char* s, int len) {
     if (!s || len <= 0) return {};
     if (!g_uiMap.empty()) {
@@ -194,7 +207,7 @@ static std::wstring TranslateOrDecode(const char* s, int len) {
 
         // Bracketed prefix: "[카미암 공주] 레미앙" (Status screen!)
         if (key.size() >= 4 && key[0] == '[') {
-            size_t rb = key.find(']');
+            size_t rb = DbcsFind(key, ']', 1);
             if (rb != std::string::npos && rb > 1) {
                 std::wstring inside = TranslateOrDecode(key.data() + 1, static_cast<int>(rb - 1));
                 std::wstring after;
@@ -299,8 +312,10 @@ static std::wstring TranslateOrDecode(const char* s, int len) {
                     continue;
                 }
                 size_t end = pos;
-                while (end < key.size() && !isHardDelim(static_cast<unsigned char>(key[end]))) {
-                    ++end;
+                while (end < key.size()) {
+                    size_t cl = DbcsCharLen(key, end);
+                    if (cl == 1 && isHardDelim(static_cast<unsigned char>(key[end]))) break;
+                    end += cl;
                 }
                 size_t trimmedEnd = end;
                 while (trimmedEnd > pos && key[trimmedEnd - 1] == ' ') {
@@ -344,15 +359,22 @@ static std::wstring TranslateOrDecode(const char* s, int len) {
 // ============================================================================
 // Local CD3 BGM Player (replaces MCI CD-Audio at PlayBGM 0x00478A70)
 // ============================================================================
-static void __stdcall HandlePlayBGM(int track) {
-    if (track <= 0) {
-        if (g_currentBgmTrack > 0) {
-            mciSendStringW(L"stop gloria_bgm", nullptr, 0, nullptr);
-            mciSendStringW(L"close gloria_bgm", nullptr, 0, nullptr);
-            g_currentBgmTrack = 0;
-        }
-        return;
+static int g_requestedBgmTrack = 0;   // last track the engine asked for (kept while BGM option is off)
+
+static bool IsBgmOptionEnabled() {
+    // [0x0054ADAF] = Option "배경음악" (1 = on). Original PlayBGM returns early when 0.
+    return *reinterpret_cast<volatile BYTE*>(0x0054ADAF) != 0;
+}
+
+static void StopLocalBgm() {
+    if (g_currentBgmTrack > 0) {
+        mciSendStringW(L"stop gloria_bgm", nullptr, 0, nullptr);
+        mciSendStringW(L"close gloria_bgm", nullptr, 0, nullptr);
     }
+    g_currentBgmTrack = 0;
+}
+
+static void StartLocalBgm(int track) {
     if (track == g_currentBgmTrack) return;
 
     int cdTrack = track + 1; // Original engine maps play CD(N) -> Track N+1
@@ -361,13 +383,12 @@ static void __stdcall HandlePlayBGM(int track) {
     if (GetFileAttributesW(filePath) == INVALID_FILE_ATTRIBUTES) {
         swprintf_s(filePath, L"%s\\music\\track%02d.wav", g_exeDir, cdTrack);
         if (GetFileAttributesW(filePath) == INVALID_FILE_ATTRIBUTES) {
+            StopLocalBgm();
             return;
         }
     }
 
-    mciSendStringW(L"stop gloria_bgm", nullptr, 0, nullptr);
-    mciSendStringW(L"close gloria_bgm", nullptr, 0, nullptr);
-
+    StopLocalBgm();
     wchar_t cmd[MAX_PATH + 96] = {};
     swprintf_s(cmd, L"open \"%s\" type mpegvideo alias gloria_bgm", filePath);
     if (mciSendStringW(cmd, nullptr, 0, nullptr) == 0) {
@@ -376,11 +397,58 @@ static void __stdcall HandlePlayBGM(int track) {
     }
 }
 
+static void __stdcall HandlePlayBGM(int track) {
+    // Original: track outside 1..27 only stops the current CD track (PlayBGM(0) = stop).
+    if (track <= 0 || track > 27) {
+        g_requestedBgmTrack = 0;
+        StopLocalBgm();
+        return;
+    }
+    g_requestedBgmTrack = track;
+    if (!IsBgmOptionEnabled()) {
+        StopLocalBgm();
+        return;
+    }
+    StartLocalBgm(track);
+}
+
 static __declspec(naked) void Trampoline_PlayBGM() {
     __asm {
         pushad
         push eax
         call HandlePlayBGM
+        popad
+        ret
+    }
+}
+
+// TMediaPlayer.Pause / Resume are only used by the BGM option toggles (option menu,
+// in-game system menu, save-game load). Without a CD the player is never opened, so the
+// original Pause raises EMCIDeviceError("not open") and aborts the caller (e.g. loading
+// a save made with BGM off). Redirect both to the local BGM player.
+static void __stdcall HandleBgmPause() {
+    StopLocalBgm();
+}
+
+static void __stdcall HandleBgmResume() {
+    if (g_requestedBgmTrack > 0 && IsBgmOptionEnabled()) {
+        StartLocalBgm(g_requestedBgmTrack);
+    }
+}
+
+static __declspec(naked) void Trampoline_MediaPause() {
+    __asm {
+        pushad
+        call HandleBgmPause
+        popad
+        ret
+    }
+}
+
+static __declspec(naked) void Trampoline_MediaResume() {
+    __asm {
+        pushad
+        call HandleBgmResume
         popad
         ret
     }
@@ -831,6 +899,16 @@ static bool ApplyVerifiedPatches() {
     DWORD relBgm = reinterpret_cast<DWORD>(&Trampoline_PlayBGM) - (0x00478A70 + 5);
     memcpy(rep_playbgm + 1, &relBgm, 4);
 
+    static const BYTE exp_mpause[]  = { 0x53, 0x8B, 0xD8, 0x80, 0xBB }; // 0x00466A78: TMediaPlayer.Pause
+    BYTE rep_mpause[5] = { 0xE9, 0, 0, 0, 0 };
+    DWORD relPause = reinterpret_cast<DWORD>(&Trampoline_MediaPause) - (0x00466A78 + 5);
+    memcpy(rep_mpause + 1, &relPause, 4);
+
+    static const BYTE exp_mresume[] = { 0x53, 0x56, 0x51, 0x8B, 0xD8 }; // 0x00466B58: TMediaPlayer.Resume
+    BYTE rep_mresume[5] = { 0xE9, 0, 0, 0, 0 };
+    DWORD relResume = reinterpret_cast<DWORD>(&Trampoline_MediaResume) - (0x00466B58 + 5);
+    memcpy(rep_mresume + 1, &relResume, 4);
+
     static const BYTE exp_avi[]     = { 0x55, 0x8B, 0xEC };       // 0x00478CEC: PlayOpeningAVI
     static const BYTE rep_avi[]     = { 0xC3, 0x90, 0x90 };
 
@@ -878,6 +956,8 @@ static bool ApplyVerifiedPatches() {
 
     const BytePatch patches[] = {
         { "Compat_SkipMciCheckOpen", 0x004663CF, sizeof(exp_mciopen), exp_mciopen, rep_mciopen },
+        { "NoCD_BgmOptionPause",     0x00466A78, sizeof(exp_mpause),  exp_mpause,  rep_mpause  },
+        { "NoCD_BgmOptionResume",    0x00466B58, sizeof(exp_mresume), exp_mresume, rep_mresume },
         { "NoCD_DisableDriveScan",   0x004788EC, sizeof(exp_findcd),  exp_findcd,  rep_findcd  },
         { "NoCD_HookLocalPlayBGM",   0x00478A70, sizeof(exp_playbgm), exp_playbgm, rep_playbgm },
         { "Compat_SkipIndeoAVI",     0x00478CEC, sizeof(exp_avi),     exp_avi,     rep_avi     },
@@ -944,6 +1024,15 @@ static void InitGloriaHook() {
 
     g_mainThreadId = GetCurrentThreadId();
     OpenLog();
+    // The engine opens data\*, savedata/* and *.sm with relative paths and never creates
+    // savedata\ itself: launching from a shortcut with another "Start in" folder, or with
+    // savedata\ missing, breaks loading/saving. Pin the working directory to the exe folder.
+    if (g_exeDir[0]) {
+        SetCurrentDirectoryW(g_exeDir);
+        wchar_t saveDir[MAX_PATH] = {};
+        swprintf_s(saveDir, L"%s\\savedata", g_exeDir);
+        CreateDirectoryW(saveDir, nullptr);
+    }
     LogMsg("gloria_hook loaded into hergloria.exe");
     LoadCustomFont();
     LoadUiDictionary();

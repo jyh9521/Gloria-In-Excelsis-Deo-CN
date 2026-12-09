@@ -35,6 +35,7 @@ pwsh -File tools\build_full_patch.ps1 -GameDir "C:\Program Files (x86)\hergloria
 ```
 
 - 译文以仓库内 `locales/zh-CN/*.tsv` 为准，干净 clone 无需 `work/` 即可构建；本地 `work/translated` 存在时只做增量覆盖，并把合并结果写回 `locales`。
+- 原版脚本与图片从 `Original Game Files\Gloria In Excelsis Deo CD2.mdf` 自动解出到 `work\orig_game\`（也可手动运行 `tools\extract_orig_game.ps1`），不再读取游戏目录里可能已被汉化污染的 `backup_orig_*`。
 - `build\music` 存在时会一并打进 `build\full_patch\music\`（仅供本机安装，请勿分发版权音轨）。
 
 安装：把 `build\full_patch` 整个文件夹拷给玩家，右键以管理员身份运行 `install_patch.bat`（自动查找游戏目录，也可把游戏目录拖到 bat 上；会校验 exe 版本，首次安装把原版 `.sm` 与被替换的图片备份到 `backup_orig_sm\`、`backup_orig_data\`）。卸载：以管理员身份运行 `uninstall_patch.bat`，还原全部原版脚本与图片。

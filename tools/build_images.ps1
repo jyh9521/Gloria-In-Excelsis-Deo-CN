@@ -1,5 +1,6 @@
 ﻿param(
-    [string]$GameDir = "C:\Program Files (x86)\hergloria"
+    [string]$GameDir = "C:\Program Files (x86)\hergloria",
+    [string]$OrigDataDir = ""
 )
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
@@ -10,9 +11,10 @@ $origBmpDir  = Join-Path $repoRoot "work\orig_bmp"
 $outData     = Join-Path $repoRoot "build\full_patch\data"
 New-Item -ItemType Directory -Force -Path $assetDir, $outData | Out-Null
 
-# Always draw on ORIGINAL images: work\orig_bmp, then the installer's backup (patch already installed), then data\
+if (-not $OrigDataDir) { $OrigDataDir = Join-Path $repoRoot "work\orig_game\data" }
+# Always draw on ORIGINAL images: pristine CD2 extraction, work\orig_bmp, then the installer's backup, then data\
 function Resolve-OrigBmp([string]$name) {
-    foreach ($p in @((Join-Path $origBmpDir $name), (Join-Path $GameDir "backup_orig_data\$name"))) {
+    foreach ($p in @((Join-Path $OrigDataDir $name), (Join-Path $origBmpDir $name), (Join-Path $GameDir "backup_orig_data\$name"))) {
         if (Test-Path $p) { return $p }
     }
     return (Join-Path $GameDir "data\$name")
