@@ -82,9 +82,16 @@ static void ToggleBorderlessFullscreen(HWND hwnd) {
 
 // Exported for version.dll's GetCursorPos hook
 extern "C" __declspec(dllexport) BOOL WINAPI Gloria_MapCursorPos(LPPOINT pt) {
+    static POINT s_last = { 320, 240 };
     if (!pt || !g_hwnd) return FALSE;
+    // While the game is in the background (or the cursor is outside its window) report the last
+    // in-game position: a clamped edge position would make the map auto-scroll on its own.
+    if (GetForegroundWindow() != g_hwnd) { *pt = s_last; return TRUE; }
     POINT cp = *pt;
     ScreenToClient(g_hwnd, &cp);
+    RECT cr;
+    GetClientRect(g_hwnd, &cr);
+    if (!PtInRect(&cr, cp)) { *pt = s_last; return TRUE; }
     RECT dst = g_dstRect;
     int dw = dst.right - dst.left;
     int dh = dst.bottom - dst.top;
@@ -97,6 +104,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI Gloria_MapCursorPos(LPPOINT pt) {
     if (gy >= g_gameH) gy = g_gameH - 1;
     pt->x = gx;
     pt->y = gy;
+    s_last = *pt;
     return TRUE;
 }
 
@@ -333,51 +341,68 @@ public:
     HRESULT STDMETHODCALLTYPE AddOverlayDirtyRect(LPRECT) override { return DD_OK; }
 
     HRESULT STDMETHODCALLTYPE Blt(LPRECT lpDestRect, LPDIRECTDRAWSURFACE lpDDSrc, LPRECT lpSrcRect, DWORD dwFlags, LPDDBLTFX lpDDBltFx) override {
+        if (!m_bits) return DD_OK;
         RECT dr = lpDestRect ? *lpDestRect : RECT{ 0, 0, m_w, m_h };
-        if (dr.left < 0) dr.left = 0;
-        if (dr.top  < 0) dr.top  = 0;
-        if (dr.right  > m_w) dr.right  = m_w;
-        if (dr.bottom > m_h) dr.bottom = m_h;
-        int dw = dr.right - dr.left;
-        int dh = dr.bottom - dr.top;
-        if (dw <= 0 || dh <= 0) return DD_OK;
 
-        if ((dwFlags & DDBLT_COLORFILL) && lpDDBltFx && m_bits) {
+        if (dwFlags & DDBLT_COLORFILL) {
+            if (!lpDDBltFx) return DDERR_INVALIDPARAMS;
+            if (dr.left < 0) dr.left = 0;
+            if (dr.top  < 0) dr.top  = 0;
+            if (dr.right  > m_w) dr.right  = m_w;
+            if (dr.bottom > m_h) dr.bottom = m_h;
+            int fw = dr.right - dr.left;
+            if (fw <= 0 || dr.bottom <= dr.top) return DD_OK;
             uint16_t color = static_cast<uint16_t>(lpDDBltFx->dwFillColor & 0xFFFF);
             for (int y = dr.top; y < dr.bottom; ++y) {
                 uint16_t* row = reinterpret_cast<uint16_t*>(m_bits + y * m_pitch) + dr.left;
-                for (int x = 0; x < dw; ++x) row[x] = color;
+                for (int x = 0; x < fw; ++x) row[x] = color;
             }
             if (m_isPrimary) PresentToWindow();
             return DD_OK;
         }
 
         auto* src = static_cast<FakeSurface*>(lpDDSrc);
-        if (!src || !src->m_bits || !m_bits) return DD_OK;
+        if (!src || !src->m_bits) return DD_OK;
         RECT sr = lpSrcRect ? *lpSrcRect : RECT{ 0, 0, src->m_w, src->m_h };
         int sw = sr.right - sr.left;
         int sh = sr.bottom - sr.top;
-        if (sw <= 0 || sh <= 0) return DD_OK;
+        int dw = dr.right - dr.left;
+        int dh = dr.bottom - dr.top;
+        if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return DD_OK;
+
+        // Clip the destination to this surface and the source to its surface, moving the other
+        // rectangle by the same (scaled) amount. Clamping only one side used to squash sprites
+        // that were partly outside the screen (map edges, scrolling).
+        auto clipAxis = [](LONG& d0, LONG& d1, LONG& s0, LONG& s1, int dLimit, int sLimit) {
+            const double scale = static_cast<double>(s1 - s0) / static_cast<double>(d1 - d0);
+            if (d0 < 0)      { s0 += static_cast<LONG>(-d0 * scale + 0.5); d0 = 0; }
+            if (d1 > dLimit) { s1 -= static_cast<LONG>((d1 - dLimit) * scale + 0.5); d1 = dLimit; }
+            if (s0 < 0)      { d0 += static_cast<LONG>(-s0 / scale + 0.5); s0 = 0; }
+            if (s1 > sLimit) { d1 -= static_cast<LONG>((s1 - sLimit) / scale + 0.5); s1 = sLimit; }
+        };
+        clipAxis(dr.left, dr.right, sr.left, sr.right, m_w, src->m_w);
+        clipAxis(dr.top, dr.bottom, sr.top, sr.bottom, m_h, src->m_h);
+        sw = sr.right - sr.left;  sh = sr.bottom - sr.top;
+        dw = dr.right - dr.left;  dh = dr.bottom - dr.top;
+        if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return DD_OK;
 
         bool useKey = ((dwFlags & DDBLT_KEYSRC) != 0) && src->m_hasSrcKey;
         if (!useKey && sw == dw && sh == dh) {
-            for (int y = 0; y < dh; ++y) {
-                int sy = sr.top + y;
-                if (sy < 0 || sy >= src->m_h) continue;
-                memcpy(m_bits + (dr.top + y) * m_pitch + dr.left * 2,
-                       src->m_bits + sy * src->m_pitch + sr.left * 2,
-                       static_cast<size_t>(dw) * 2);
+            // memmove + row order handle overlapping self-blits (e.g. scrolling within one surface)
+            bool bottomUp = (src == this) && (dr.top > sr.top);
+            for (int i = 0; i < dh; ++i) {
+                int y = bottomUp ? (dh - 1 - i) : i;
+                memmove(m_bits + (dr.top + y) * m_pitch + dr.left * 2,
+                        src->m_bits + (sr.top + y) * src->m_pitch + sr.left * 2,
+                        static_cast<size_t>(dw) * 2);
             }
         } else {
             for (int y = 0; y < dh; ++y) {
                 int sy = sr.top + (y * sh) / dh;
-                if (sy < 0 || sy >= src->m_h) continue;
                 uint16_t* drow = reinterpret_cast<uint16_t*>(m_bits + (dr.top + y) * m_pitch) + dr.left;
                 const uint16_t* srow = reinterpret_cast<const uint16_t*>(src->m_bits + sy * src->m_pitch);
                 for (int x = 0; x < dw; ++x) {
-                    int sx = sr.left + (x * sw) / dw;
-                    if (sx < 0 || sx >= src->m_w) continue;
-                    uint16_t px = srow[sx];
+                    uint16_t px = srow[sr.left + (x * sw) / dw];
                     if (useKey && px >= src->m_srcKeyLow && px <= src->m_srcKeyHigh) continue;
                     drow[x] = px;
                 }

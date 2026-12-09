@@ -352,6 +352,76 @@ function Complete-Sentence([string]$cmd, [string]$zh, [string[]]$lines, [int]$id
     return $zh
 }
 
+# ----------------------------------------------------------------------------
+# Fixes for bugs in the ORIGINAL scripts (applied to the Korean text before translation)
+# - A missing script file makes the engine call Application.Terminate (game silently quits):
+#   melroam.sm "introduce a man to Riril" runs ryrl-*.sm, bairan.sm secret door runs bai-dun1.sm,
+#   dungeon7.sm "accept the deal" runs arrest0.sm. None of these files ever shipped (cut content).
+# - Sound effects named w-ghost / w-magic / w-power only exist as W_GHOST / W_MAGIC / W_POWER.WAV.
+# ----------------------------------------------------------------------------
+$scriptFixesAll = @(
+    @{ Find = 'play WAV("w-ghost")'; Replace = 'play WAV("w_ghost")' },
+    @{ Find = 'play WAV("w-magic")'; Replace = 'play WAV("w_magic")' },
+    @{ Find = 'play WAV("w-power")'; Replace = 'play WAV("w_power")' }
+)
+$scriptFixes = @{
+    'melroam.sm'  = @(
+        @{ Find = 'run script("ryrl-lyn")'; Replace = '' },
+        @{ Find = 'run script("ryrl-jun")'; Replace = '' },
+        @{ Find = 'run script("ryrl-led")'; Replace = '' },
+        @{ Find = 'run script("ryrl-jur")'; Replace = '' }
+    )
+    'bairan.sm'   = @(
+        @{ Find = 'run script("bai-dun1")'
+           Replace = "clear monologue(1)`r`n      add monologue(1,`"안쪽은 무너져서 막혀 있어..`",255,255,255)`r`n      set monologue(1,0,1,0)" }
+    )
+    'dungeon7.sm' = @(
+        @{ Find = 'add talk(2,"알겠습니다.. 그럼 약속은 꼭 지켜주세요.")'; Replace = '' }
+    )
+}
+# Original authoring typos: unbalanced quotes in ~30 dialogue/move lines. The engine shows such
+# lines garbled (and they could not be matched for translation), so balance them first.
+$quoteFixesExact = @(
+    @{ Find = "talk('헤헷.. 좋은 하루 되세요!`")";                  Replace = 'talk("헤헷.. 좋은 하루 되세요!")' },
+    @{ Find = "계승한 자였다.')";                                  Replace = '계승한 자였다.")' },
+    @{ Find = "talk(`"'물-땅-불-바람`"으로";                        Replace = "talk(`"'물-땅-불-바람'으로" },
+    @{ Find = "talk(`"'제발이리온`"이라는";                         Replace = "talk(`"'제발이리온'이라는" }
+)
+$quoteCmd = '(?:talk|add talk|대사준비|add monologue|이동준비)'
+$quoteRules = @(
+    # cmd(N,text")  -> cmd(N,"text")          (missing opening quote)
+    @{ Rx = [regex]('^(\s*' + $quoteCmd + '\s*\([^",()]*,)([^"(),\s][^"]*"(?:,[^"]*)?\)\s*)$'); Rep = '$1"$2' },
+    # cmd("text)    -> cmd("text")            (missing closing quote before the parenthesis)
+    @{ Rx = [regex]('^(\s*' + $quoteCmd + '\s*\((?:[^"]*,)?"[^"]*?)(\)\s*)$'); Rep = '$1"$2' },
+    # cmd("text     -> cmd("text")            (missing closing quote and parenthesis)
+    @{ Rx = [regex]('^(\s*' + $quoteCmd + '\s*\((?:[^"]*,)?"[^"]*[^)\s])\s*$'); Rep = '$1")' }
+)
+function Repair-Quotes([string]$text) {
+    foreach ($fx in $quoteFixesExact) { $text = $text.Replace($fx.Find, $fx.Replace) }
+    $parts = [regex]::Split($text, '(\r?\n)')
+    for ($k = 0; $k -lt $parts.Count; $k += 2) {
+        $ln = $parts[$k]
+        if ((($ln.Length - $ln.Replace('"', '').Length) % 2) -eq 0 -or $ln.TrimStart().StartsWith('//')) { continue }
+        foreach ($r in $quoteRules) {
+            if ($r.Rx.IsMatch($ln)) { $parts[$k] = $r.Rx.Replace($ln, $r.Rep); break }
+        }
+    }
+    return ($parts -join '')
+}
+
+function Apply-ScriptFixes([string]$fileName, [string]$text) {
+    $text = Repair-Quotes $text
+    foreach ($fx in $scriptFixesAll) { $text = $text.Replace($fx.Find, $fx.Replace) }
+    $key = $fileName.ToLowerInvariant()
+    if ($scriptFixes.ContainsKey($key)) {
+        foreach ($fx in $scriptFixes[$key]) {
+            if (-not $text.Contains($fx.Find)) { throw "Script fix target not found in ${fileName}: $($fx.Find)" }
+            $text = $text.Replace($fx.Find, $fx.Replace)
+        }
+    }
+    return $text
+}
+
 # Split keeping each line's own terminator (a few original scripts mix bare LF into CRLF files)
 function Split-Lines([string]$text) {
     $parts = [regex]::Split($text, '(\r?\n)')
@@ -377,10 +447,12 @@ foreach ($f in $origSmFiles) {
 
     $origBytes = [System.IO.File]::ReadAllBytes($srcPath)
     $origText  = $cp949.GetString($origBytes)
+    $fixedText = Apply-ScriptFixes $f.Name $origText
+    $changed   = ($fixedText -cne $origText)
+    $origText  = $fixedText
     $lines, $seps = Split-Lines $origText
 
     $ms = New-Object System.IO.MemoryStream
-    $changed = $false
     $inDisc = $false
     for ($idx = 0; $idx -lt $lines.Count; $idx++) {
         $line = $lines[$idx]
