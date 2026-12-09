@@ -613,21 +613,63 @@ namespace GloriaSetup
             Log(string.Format("  已安装 {0} 个补丁文件", files.Length));
         }
 
+        public string ShortcutError;   // shown to the user on the done page
+
         void CreateShortcut(string target)
         {
-            try
+            string exe = Path.Combine(target, "hergloria.exe");
+            var made = new List<string>();
+            string err = null;
+            var places = new[] {
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "她的骑士团") };
+            foreach (string dir in places)
             {
-                string lnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "她的骑士团.lnk");
-                Type t = Type.GetTypeFromProgID("WScript.Shell");
-                object sh = Activator.CreateInstance(t);
-                object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, sh, new object[] { lnk });
-                Type st = sc.GetType();
-                st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { Path.Combine(target, "hergloria.exe") });
-                st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { target });
-                st.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
-                Log("已创建桌面快捷方式。");
+                try
+                {
+                    if (string.IsNullOrEmpty(dir)) continue;
+                    Directory.CreateDirectory(dir);
+                    string lnk = Path.Combine(dir, "她的骑士团.lnk");
+                    var link = (IShellLinkW)new ShellLinkCo();
+                    link.SetPath(exe);
+                    link.SetWorkingDirectory(target);
+                    link.SetIconLocation(exe, 0);
+                    link.SetDescription("她的骑士团 Gloria in Excelsis Deo 简体中文版");
+                    ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(lnk, true);
+                    Marshal.ReleaseComObject(link);
+                    if (!File.Exists(lnk)) throw new IOException("快捷方式文件没有生成：" + lnk);
+                    made.Add(lnk);
+                }
+                catch (Exception ex) { if (err == null) err = ex.Message; }
             }
-            catch (Exception ex) { Log("创建快捷方式失败：" + ex.Message); }
+            if (made.Count > 0) Log("已创建快捷方式：" + string.Join("、", made.ToArray()));
+            if (err != null) { ShortcutError = err; Log("创建快捷方式失败：" + err); }
+        }
+
+        [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+        class ShellLinkCo { }
+
+        [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]
+        interface IShellLinkW
+        {
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int cch, IntPtr pfd, uint flags);
+            void GetIDList(out IntPtr ppidl);
+            void SetIDList(IntPtr pidl);
+            void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder name, int cch);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string name);
+            void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder dir, int cch);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string dir);
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int cch);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
+            void GetHotkey(out short hotkey);
+            void SetHotkey(short hotkey);
+            void GetShowCmd(out int showCmd);
+            void SetShowCmd(int showCmd);
+            void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int cch, out int icon);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int icon);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string rel, uint reserved);
+            void Resolve(IntPtr hwnd, uint flags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string file);
         }
 
         static string Sha256(string path)
