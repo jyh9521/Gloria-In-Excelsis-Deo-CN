@@ -66,7 +66,12 @@ if (-not $hasWork) {
 }
 
 # Start from a clean output folder so stale files from older builds never ship
-if (Test-Path $outDir) { Remove-Item $outDir -Recurse -Force }
+if (Test-Path $outDir) {
+    try { Remove-Item $outDir -Recurse -Force -ErrorAction Stop }
+    catch {
+        throw "Cannot clear $outDir (in use). Close GloriaSetup.exe / the game, any Explorer window showing that folder, and any terminal whose current directory is inside it, then rerun. ($($_.Exception.Message))"
+    }
+}
 New-Item -ItemType Directory -Force -Path $outData | Out-Null
 
 # Committed catalogs (locales\zh-CN) are the baseline; work\translated only adds/overrides entries.
