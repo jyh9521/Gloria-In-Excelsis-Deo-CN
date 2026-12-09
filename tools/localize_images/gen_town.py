@@ -10,7 +10,16 @@ def town_mask(a, x0=200, y0=95):
     near=cv2.dilate(core,np.ones((9,9),np.uint8))>0
     halo=(R-B>24)&near
     m=(core>0)|halo
-    return cv2.dilate(m.astype(np.uint8)*255,np.ones((3,3),np.uint8))
+    m=cv2.dilate(m.astype(np.uint8)*255,np.ones((3,3),np.uint8))
+    # English art title (charcoal letters with a pale halo) in the top-left corner
+    L=a.mean(2); t=np.zeros(L.shape,np.uint8); t[:106,:470]=(L[:106,:470]<160)
+    n,lab,st,_=cv2.connectedComponentsWithStats(t,8)
+    keep=np.zeros(n,bool)
+    for i in range(1,n):   # letters sit in the band; sketch lines (e.g. Bairan's spire) rise from below
+        y,h=st[i,1],st[i,3]; keep[i]= y<50 and y+h<100
+    t=keep[lab].astype(np.uint8)
+    t=cv2.dilate(t*255,np.ones((11,11),np.uint8))
+    return m|t
 def clean_town(name, donor=None, best=True):
     a=load(name); m=town_mask(a)
     smooth=fsr(a,m>0,best)
@@ -40,6 +49,24 @@ TOWNS={
  'PAROLA.JPG':('town_clean_parola.jpg','帕罗拉',"位于大陆北方的罗安王国首都。\n整座城市跨河而建，\n宛如漂浮在江面上的王宫久负盛名。\n\n帕罗拉以多层建筑居多、\n色彩绚丽斑斓而著称，\n被誉为大陆最美丽的都市。\n\n此外，城市东侧的大寺院\n也是现任教皇厅的所在地。"),
  'ZED.JPG':('','泽德',"泽德是罗安王国的商业重镇，\n以城西的大图书馆闻名于世，\n市民们至今仍为百年前成功守住城市\n免遭卡米安侵略而深感自豪。\n\n这里是暴风骑士团的总部所在地，\n也是罗安的商业与行政中心。\n城东的「杰罗姆商会」便是其缩影——\n依托遍布全大陆的庞大流通网络\n与雄厚资本，已发展为现代企业般的规模。"),
 }
+SERIFB=FONT_DIR+'NotoSerifCJK-Bold.ttc'
+def art_title(a, title):
+    """Chinese version of the card's corner title: flat charcoal letters, tall and narrow,
+    with the original's thin warm-white halo."""
+    H,W=a.shape[:2]; f=F(SERIFB,66)
+    gap=6; widths=[f.getlength(ch) for ch in title]
+    tw=sum(widths)+gap*(len(title)-1)
+    m=Image.new('L',(int(tw)+40,100),0); d=ImageDraw.Draw(m); x=20
+    for ch,w in zip(title,widths): d.text((x,50),ch,font=f,fill=255,anchor='lm'); x+=w+gap
+    sx=0.86                                  # condense like the art-nouveau capitals
+    m=m.resize((int(m.width*sx),m.height),Image.LANCZOS)
+    full=Image.new('L',(W,H),0); full.paste(m,(14-int(20*sx),0))
+    t=np.array(full).astype(float)/255
+    halo=(cv2.GaussianBlur(cv2.dilate(t,np.ones((5,5))),(0,0),1.6)*1.6).clip(0,1)[...,None]
+    c=a.astype(float)
+    c=c*(1-halo*0.85)+np.array((255,250,240),float)*halo*0.85
+    tt=t[...,None]; c=c*(1-tt)+np.array((74,74,76),float)*tt
+    return c.clip(0,255).astype(np.uint8)
 LAYOUT={'ZED.JPG':dict(x=274,y_head=97,y_body=133)}
 def render_town(clean, title, body, x=240, y_head=108, y_body=143, pitch=25, right=632):
     fh=F(SANS,24); fb=F(SANS,18)
@@ -55,6 +82,7 @@ def render_town(clean, title, body, x=240, y_head=108, y_body=143, pitch=25, rig
             f=F(SANS,f.size-1)
         items.append((line,(x,y_body+i*pitch),f,'lt',tr))
     t=text_layer((W,H),items)
+    clean=art_title(clean,title)
     return apply_glow(clean,t,fill=(255,255,140),glow=(255,255,225),gain=1.3,radius=1.3,glow_dilate=1,strength=0.65,edge=(150,140,50),edge_alpha=0.55)
 def build_town(name):
     donor,title,body=TOWNS[name]
