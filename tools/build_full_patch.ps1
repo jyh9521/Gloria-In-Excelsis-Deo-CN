@@ -23,6 +23,19 @@ $outData   = Join-Path $outDir "data"
 # ----------------------------------------------------------------------------
 # Preflight: original game files, compiled DLLs, translation sources
 # ----------------------------------------------------------------------------
+# Pristine original files (scripts/images) come from work\orig_game, extracted from the CD2 image.
+# Never read them from an installed game folder: a patched install or a polluted backup_orig_* would
+# feed translated files back into the build.
+$origGameDir = Join-Path $repoRoot "work\orig_game"
+$cd2Image = Join-Path $repoRoot "Original Game Files\Gloria In Excelsis Deo CD2.mdf"
+if (-not (Test-Path (Join-Path $origGameDir "data")) -and (Test-Path $cd2Image)) {
+    & (Join-Path $repoRoot "tools\extract_orig_game.ps1") -CdImage $cd2Image -OutDir $origGameDir
+}
+# No installed game needed: fall back to the exe extracted from the CD2 image
+if (-not (Test-Path (Join-Path $GameDir "hergloria.exe")) -and (Test-Path (Join-Path $origGameDir "hergloria.exe"))) {
+    Write-Host "[OK] hergloria.exe not found in '$GameDir', using $origGameDir"
+    $GameDir = $origGameDir
+}
 $exePath = Join-Path $GameDir "hergloria.exe"
 if (-not (Test-Path $exePath)) { throw "hergloria.exe not found in '$GameDir'. Pass -GameDir <your game folder>." }
 if (-not $SkipHashCheck) {
@@ -38,14 +51,6 @@ foreach ($dll in @("build\gloria_hook\version.dll", "build\gloria_ddraw\ddraw.dl
         throw "$dll not found. Run src\gloria_hook\build.ps1 and src\gloria_ddraw\build.ps1 first."
     }
 }
-# Pristine original files (scripts/images) come from work\orig_game, extracted from the CD2 image.
-# Never read them from an installed game folder: a patched install or a polluted backup_orig_* would
-# feed translated files back into the build.
-$origGameDir = Join-Path $repoRoot "work\orig_game"
-$cd2Image = Join-Path $repoRoot "Original Game Files\Gloria In Excelsis Deo CD2.mdf"
-if (-not (Test-Path (Join-Path $origGameDir "data")) -and (Test-Path $cd2Image)) {
-    & (Join-Path $repoRoot "tools\extract_orig_game.ps1") -CdImage $cd2Image -OutDir $origGameDir
-}
 if (Test-Path (Join-Path $origGameDir "data")) {
     $origDataDir = Join-Path $origGameDir "data"
     Write-Host "[OK] Using pristine originals from $origDataDir"
@@ -53,6 +58,7 @@ if (Test-Path (Join-Path $origGameDir "data")) {
     $origDataDir = if (Test-Path (Join-Path $GameDir "backup_orig_sm")) { Join-Path $GameDir "backup_orig_sm" } else { Join-Path $GameDir "data" }
     Write-Warning "work\orig_game not found (put the CD2 image in 'Original Game Files' or run tools\extract_orig_game.ps1). Falling back to $origDataDir; make sure it holds UNPATCHED files."
 }
+
 
 $hasWork = (Test-Path $chunkDir) -and (Test-Path $transDir)
 if (-not $hasWork) {
