@@ -38,7 +38,11 @@ pwsh -File tools\build_full_patch.ps1 -GameDir "C:\Program Files (x86)\hergloria
 - 原版脚本与图片从 `Original Game Files\Gloria In Excelsis Deo CD2.mdf` 自动解出到 `work\orig_game\`（也可手动运行 `tools\extract_orig_game.ps1`），不再读取游戏目录里可能已被汉化污染的 `backup_orig_*`。
 - `build\music` 存在时会一并打进 `build\full_patch\music\`（仅供本机安装，请勿分发版权音轨）。
 
-发布：用 `pwsh -File tools\build_full_patch.ps1 -Release` 构建，不会打包 CD3 音乐；把 `build\full_patch` 压缩后发布即可。补丁包内含汉化脚本、图片、UI 词典、字体和两个 DLL，不含原版 exe、语音和音乐。玩家需要自己安装正版游戏（CD1 和 CD2），想要 BGM 的话，把自己的 CD3 镜像（`.mds`，旁边放 `.mdf`）拖到 `extract_bgm.bat` 上提取音乐，再运行 `install_patch.bat`。
+发布：用 `pwsh -File tools\build_full_patch.ps1 -Release` 构建（不打包 CD3 音乐），把 `build\full_patch` 压缩后发布。补丁包含汉化脚本、图片、UI 词典、字体、两个 DLL 和一体化安装器，不含任何原版文件。
+
+玩家安装（推荐）：以管理员身份运行 `GloriaSetup.exe`，分别选择 CD1、CD2、CD3（镜像 `.mds`/`.mdf`/`.iso`/`.cue`，或已插入/挂载的光驱盘符），安装器会从光盘安装游戏到 `C:\Program Files (x86)\hergloria`、提取 CD3 背景音乐并打上补丁，同时创建桌面快捷方式。补丁包旁边或 `Original Game Files` 里的镜像、已插入的光盘会自动识别。`GloriaSetup.exe` 由构建脚本用 Windows 自带的 .NET Framework 4 `csc.exe` 编译，不需要 Visual Studio。
+
+已经装好游戏的玩家也可以继续用 `install_patch.bat`，BGM 用 `extract_bgm.bat` 从自己的 CD3 镜像提取。
 
 安装：把 `build\full_patch` 整个文件夹拷给玩家，右键以管理员身份运行 `install_patch.bat`（自动查找游戏目录，也可把游戏目录拖到 bat 上；会校验 exe 版本，首次安装把原版 `.sm` 与被替换的图片备份到 `backup_orig_sm\`、`backup_orig_data\`）。卸载：以管理员身份运行 `uninstall_patch.bat`，还原全部原版脚本与图片。
 

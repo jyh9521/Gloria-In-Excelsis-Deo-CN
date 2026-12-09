@@ -698,6 +698,20 @@ Copy-Item (Join-Path $repoRoot "build\gloria_hook\version.dll") (Join-Path $outD
 Copy-Item (Join-Path $repoRoot "build\gloria_ddraw\ddraw.dll")  (Join-Path $outDir "ddraw.dll")   -Force
 Copy-Item (Join-Path $repoRoot "tools\fix_wav_filenames.ps1")   (Join-Path $outDir "fix_wav_filenames.ps1") -Force
 Copy-Item (Join-Path $repoRoot "tools\extract_cd3_bgm.ps1")     (Join-Path $outDir "extract_cd3_bgm.ps1") -Force
+
+# One-click installer (CD1+CD2+CD3 -> game + BGM + patch). Built with the csc.exe that ships with
+# .NET Framework 4.x, so no Visual Studio is needed.
+$csc = @("$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe", "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe") |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+$setupSrc = Join-Path $repoRoot "src\gloria_setup"
+if ($csc) {
+    & $csc /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll `
+        "/win32manifest:$(Join-Path $setupSrc 'app.manifest')" "/out:$(Join-Path $outDir 'GloriaSetup.exe')" (Join-Path $setupSrc "GloriaSetup.cs")
+    if ($LASTEXITCODE -ne 0) { throw "GloriaSetup.exe failed to compile" }
+    Write-Host "[OK] Built GloriaSetup.exe"
+} else {
+    Write-Warning ".NET Framework 4 csc.exe not found: GloriaSetup.exe was not built (install_patch.bat still works)."
+}
 $fontSrc = Join-Path $repoRoot "assets\LXGWWenKaiMonoGBScreen.ttf"
 $licSrc  = Join-Path $repoRoot "assets\LXGWWenKai_OFL.txt"
 if (Test-Path $fontSrc) {
