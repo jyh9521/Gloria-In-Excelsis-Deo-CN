@@ -27,7 +27,7 @@ namespace GloriaSetup
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new SetupForm());
+            Application.Run(new MainForm());
         }
     }
 
@@ -394,7 +394,11 @@ namespace GloriaSetup
     {
         public const string ExpectedExeSha256 = "13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4f1baf0b4bfaf7f43c8";
         public Action<string> Log;
-        public Action<string, double> Progress;   // stage text, 0..1
+        public Action<string, double> Progress;   // stage text, overall 0..1
+        public Action<string> Stage;              // big stage title
+        double stageBase, stageSpan;
+        void BeginStage(string title, double from, double to) { stageBase = from; stageSpan = to - from; if (Stage != null) Stage(title); Report(title, 0); }
+        void Report(string text, double frac) { if (Progress != null) Progress(text, stageBase + stageSpan * Math.Max(0, Math.Min(1, frac))); }
         public Func<string, bool> Confirm;
         static readonly Encoding Cp949 = Encoding.GetEncoding(949);
 
@@ -422,8 +426,11 @@ namespace GloriaSetup
 
                 PrepareTarget(target);
 
+                double cd1End = tracks != null ? 0.62 : 0.95;
+                BeginStage("正在安装游戏本体", 0, 0.22);
                 Log("从 CD2 安装游戏主程序与资源…");
                 using (Stream st = s2.OpenSetupExe()) ExtractInstallFactory(st, target, "CD2");
+                BeginStage("正在安装语音与音效", 0.22, cd1End);
                 Log("从 CD1 安装语音与音效…");
                 using (Stream st = s1.OpenSetupExe()) ExtractInstallFactory(st, target, "CD1");
 
@@ -435,6 +442,7 @@ namespace GloriaSetup
 
                 if (tracks != null)
                 {
+                    BeginStage("正在提取背景音乐", cd1End, 0.97);
                     Log("从 CD3 提取背景音乐…");
                     ExtractMusic(s3, tracks, Path.Combine(target, "music"));
                 }
@@ -443,11 +451,12 @@ namespace GloriaSetup
                     Log("未选择 CD3：游戏将没有背景音乐。");
                 }
 
+                BeginStage("正在安装中文补丁", 0.97, 1.0);
                 Log("安装中文补丁…");
                 ApplyPatch(patchDir, target);
                 Directory.CreateDirectory(Path.Combine(target, "savedata"));
                 if (shortcut) CreateShortcut(target);
-                Progress("完成", 1);
+                Report("完成", 1);
                 Log("安装完成：" + target);
             }
         }
@@ -528,7 +537,7 @@ namespace GloriaSetup
                             if (outFs.Length != usz) throw new Exception(label + " 解压出错：" + rel);
                         }
                         count++;
-                        if ((count & 15) == 0) Progress(label + "：" + rel, (double)dataStart / st.Length);
+                        if ((count & 7) == 0) Report(rel, (double)dataStart / st.Length);
                     }
                 }
                 p = dataStart + csz;
@@ -539,6 +548,8 @@ namespace GloriaSetup
         void ExtractMusic(DiscSource s, List<AudioTrack> tracks, string dir)
         {
             Directory.CreateDirectory(dir);
+            long all = 0, base0 = 0;
+            foreach (AudioTrack t0 in tracks) all += t0.Sectors;
             byte[] buf = new byte[20 * 2352];
             foreach (AudioTrack t in tracks)
             {
@@ -559,9 +570,10 @@ namespace GloriaSetup
                         if (n <= 0) break;
                         bw.Write(buf, 0, n * 2352);
                         done += n;
-                        if ((done % 1000) < n) Progress(string.Format("CD3：track{0:D2}", t.Number), (double)done / t.Sectors);
+                        if ((done % 600) < n) Report(string.Format("track{0:D2}.wav", t.Number), (double)(base0 + done) / all);
                     }
                 }
+                base0 += t.Sectors;
                 Log(string.Format("  track{0:D2}.wav（{1:N0} 秒）", t.Number, t.Sectors / 75.0));
             }
         }
@@ -592,7 +604,7 @@ namespace GloriaSetup
                     if (!File.Exists(bak)) File.Copy(dest, bak);
                 }
                 File.Copy(f, dest, true);
-                if ((++i & 31) == 0) Progress("中文补丁", (double)i / files.Length);
+                if ((++i & 31) == 0) Report(name, (double)i / files.Length);
             }
             File.Copy(Path.Combine(patchDir, "version.dll"), Path.Combine(target, "version.dll"), true);
             File.Copy(Path.Combine(patchDir, "ddraw.dll"), Path.Combine(target, "ddraw.dll"), true);
@@ -651,182 +663,4 @@ namespace GloriaSetup
         public override void Write(byte[] buf, int o, int c) { throw new NotSupportedException(); }
     }
 
-    // ------------------------------------------------------------------------
-    // UI
-    // ------------------------------------------------------------------------
-    class SetupForm : Form
-    {
-        TextBox[] cdBox = new TextBox[3];
-        TextBox targetBox, logBox;
-        CheckBox shortcutBox;
-        ProgressBar bar;
-        Label stage;
-        Button installBtn;
-        readonly string patchDir = AppDomain.CurrentDomain.BaseDirectory;
-
-        public SetupForm()
-        {
-            Text = "她的骑士团 Gloria in Excelsis Deo 简体中文版 安装程序";
-            Font = new Font("Microsoft YaHei UI", 9F);
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
-            AutoScaleDimensions = new SizeF(96F, 96F);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(640, 470);
-
-            var intro = new Label();
-            intro.Text = "请选择三张原版光盘（镜像文件 .mds/.mdf/.iso/.cue，或已插入/挂载的光驱盘符如 E:）。\n" +
-                         "安装程序会从光盘安装游戏、提取 CD3 背景音乐，并自动打上汉化与免 CD 补丁。";
-            intro.SetBounds(16, 12, 610, 40);
-            Controls.Add(intro);
-
-            string[] labels = { "CD1（语音）", "CD2（游戏本体）", "CD3（音乐，可选）" };
-            for (int i = 0; i < 3; i++)
-            {
-                int y = 62 + i * 34;
-                var l = new Label(); l.Text = labels[i]; l.SetBounds(16, y + 4, 120, 22); Controls.Add(l);
-                var tb = new TextBox(); tb.SetBounds(140, y, 390, 24); Controls.Add(tb); cdBox[i] = tb;
-                var bt = new Button(); bt.Text = "浏览…"; bt.SetBounds(540, y - 1, 84, 26); Controls.Add(bt);
-                int idx = i;
-                bt.Click += delegate { BrowseImage(idx); };
-            }
-
-            var tl = new Label(); tl.Text = "安装位置"; tl.SetBounds(16, 170, 120, 22); Controls.Add(tl);
-            targetBox = new TextBox(); targetBox.SetBounds(140, 166, 390, 24);
-            targetBox.Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "hergloria");
-            Controls.Add(targetBox);
-            var tb2 = new Button(); tb2.Text = "浏览…"; tb2.SetBounds(540, 165, 84, 26); Controls.Add(tb2);
-            tb2.Click += delegate
-            {
-                using (var d = new FolderBrowserDialog())
-                {
-                    d.SelectedPath = targetBox.Text;
-                    if (d.ShowDialog(this) == DialogResult.OK) targetBox.Text = d.SelectedPath;
-                }
-            };
-
-            shortcutBox = new CheckBox(); shortcutBox.Text = "创建桌面快捷方式"; shortcutBox.Checked = true;
-            shortcutBox.SetBounds(140, 198, 200, 24); Controls.Add(shortcutBox);
-
-            stage = new Label(); stage.SetBounds(16, 230, 610, 20); Controls.Add(stage);
-            bar = new ProgressBar(); bar.SetBounds(16, 252, 608, 20); bar.Maximum = 1000; Controls.Add(bar);
-            logBox = new TextBox(); logBox.Multiline = true; logBox.ReadOnly = true; logBox.ScrollBars = ScrollBars.Vertical;
-            logBox.SetBounds(16, 280, 608, 136); Controls.Add(logBox);
-
-            installBtn = new Button(); installBtn.Text = "开始安装"; installBtn.SetBounds(424, 428, 100, 30); Controls.Add(installBtn);
-            installBtn.Click += delegate { StartInstall(); };
-            var close = new Button(); close.Text = "关闭"; close.SetBounds(530, 428, 94, 30); Controls.Add(close);
-            close.Click += delegate { Close(); };
-
-            AutoDetect();
-        }
-
-        void BrowseImage(int idx)
-        {
-            using (var d = new OpenFileDialog())
-            {
-                d.Filter = "光盘镜像 (*.mds;*.mdf;*.iso;*.cue;*.bin;*.img)|*.mds;*.mdf;*.iso;*.cue;*.bin;*.img|所有文件 (*.*)|*.*";
-                d.Title = "选择 CD" + (idx + 1) + " 镜像";
-                if (d.ShowDialog(this) == DialogResult.OK) cdBox[idx].Text = d.FileName;
-            }
-        }
-
-        // Prefill from optical drives and from images next to the installer / in "Original Game Files"
-        void AutoDetect()
-        {
-            try
-            {
-                foreach (DriveInfo d in DriveInfo.GetDrives())
-                {
-                    if (d.DriveType != DriveType.CDRom || !d.IsReady) continue;
-                    string root = d.RootDirectory.FullName;
-                    if (Directory.GetFiles(root, "SETUP_G*.EXE").Length > 0) SetIfEmpty(0, root.Substring(0, 2));
-                    else if (Directory.GetFiles(root, "SETUP_C*.EXE").Length > 0) SetIfEmpty(1, root.Substring(0, 2));
-                    else if (Directory.GetFiles(root, "*.cda").Length >= 20) SetIfEmpty(2, root.Substring(0, 2));
-                }
-            }
-            catch { }
-            var dirs = new List<string> { patchDir, Path.Combine(patchDir, ".."), Path.Combine(patchDir, "..", "Original Game Files"), Path.Combine(patchDir, "..", "..", "Original Game Files") };
-            foreach (string dir in dirs)
-            {
-                try
-                {
-                    if (!Directory.Exists(dir)) continue;
-                    foreach (string ext in new[] { "*.mds", "*.cue", "*.iso", "*.mdf" })
-                        foreach (string f in Directory.GetFiles(dir, ext))
-                        {
-                            string n = Path.GetFileNameWithoutExtension(f).ToUpperInvariant().Replace(" ", "");
-                            for (int i = 0; i < 3; i++)
-                                if (n.EndsWith("CD" + (i + 1)) || n.Contains("CD" + (i + 1) + "_") || n.Contains("DISC" + (i + 1)))
-                                    SetIfEmpty(i, Path.GetFullPath(f));
-                        }
-                }
-                catch { }
-            }
-        }
-
-        void SetIfEmpty(int i, string v) { if (cdBox[i].Text.Length == 0) cdBox[i].Text = v; }
-
-        void Log(string s)
-        {
-            if (InvokeRequired) { BeginInvoke(new Action<string>(Log), s); return; }
-            logBox.AppendText(s + "\r\n");
-        }
-
-        void SetProgress(string text, double v)
-        {
-            if (InvokeRequired) { BeginInvoke(new Action<string, double>(SetProgress), text, v); return; }
-            stage.Text = text;
-            bar.Value = Math.Max(0, Math.Min(1000, (int)(v * 1000)));
-        }
-
-        bool AskYesNo(string msg)
-        {
-            if (InvokeRequired) return (bool)Invoke(new Func<string, bool>(AskYesNo), msg);
-            return MessageBox.Show(this, msg, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
-        }
-
-        void StartInstall()
-        {
-            if (cdBox[0].Text.Trim().Length == 0 || cdBox[1].Text.Trim().Length == 0)
-            {
-                MessageBox.Show(this, "请至少选择 CD1 和 CD2。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-            if (cdBox[2].Text.Trim().Length == 0 &&
-                MessageBox.Show(this, "没有选择 CD3，游戏将没有背景音乐。继续吗？", Text, MessageBoxButtons.YesNo) != DialogResult.Yes)
-                return;
-            foreach (Control c in Controls) if (c is Button || c is TextBox || c is CheckBox) c.Enabled = c == logBox;
-            logBox.Enabled = true;
-            string cd1 = cdBox[0].Text, cd2 = cdBox[1].Text, cd3 = cdBox[2].Text.Trim(), target = targetBox.Text.Trim();
-            bool sc = shortcutBox.Checked;
-            var th = new Thread(delegate ()
-            {
-                bool ok = false;
-                try
-                {
-                    var inst = new Installer();
-                    inst.Log = Log; inst.Progress = SetProgress; inst.Confirm = AskYesNo;
-                    inst.Run(cd1, cd2, cd3, target, patchDir, sc);
-                    ok = true;
-                }
-                catch (OperationCanceledException) { Log("已取消。"); }
-                catch (UnauthorizedAccessException ex) { Log("[错误] 没有写入权限：" + ex.Message); }
-                catch (Exception ex) { Log("[错误] " + ex.Message); }
-                BeginInvoke(new Action(delegate
-                {
-                    foreach (Control c in Controls) c.Enabled = true;
-                    if (ok)
-                    {
-                        installBtn.Enabled = false;
-                        MessageBox.Show(this, "安装完成！\n可以从桌面快捷方式或 " + Path.Combine(target, "hergloria.exe") + " 启动游戏。", Text,
-                            MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    }
-                }));
-            });
-            th.IsBackground = true;
-            th.Start();
-        }
-    }
 }
