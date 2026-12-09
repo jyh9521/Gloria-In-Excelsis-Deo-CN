@@ -717,7 +717,7 @@ $csc = @("$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe", "$env:WINDI
 $setupSrc = Join-Path $repoRoot "src\gloria_setup"
 if ($csc) {
     & $csc /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll `
-        "/win32manifest:$(Join-Path $setupSrc 'app.manifest')" "/resource:$(Join-Path $repoRoot 'assets\logo_cn_alpha.png'),logo.png" `
+        "/win32manifest:$(Join-Path $setupSrc 'app.manifest')" "/win32icon:$(Join-Path $repoRoot 'assets\game.ico')" "/resource:$(Join-Path $repoRoot 'assets\logo_cn_alpha.png'),logo.png" `
         "/out:$(Join-Path $outDir 'GloriaSetup.exe')" (Join-Path $setupSrc "GloriaSetup.cs") (Join-Path $setupSrc "SetupUI.cs")
     if ($LASTEXITCODE -ne 0) { throw "GloriaSetup.exe failed to compile" }
     Write-Host "[OK] Built GloriaSetup.exe"

@@ -323,7 +323,7 @@ namespace GloriaSetup
 
         public MainForm()
         {
-            Text = "她的骑士团 简体中文版 安装程序";
+            Text = "她的骑士团 简体中文版安装器";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = T.Surface;
@@ -750,7 +750,7 @@ namespace GloriaSetup
                 g.DrawImage(logo, heroC.X - lw / 2, heroC.Y - lh / 2 - 8, lw, lh);
             }
             else G.Text(g, "她的骑士团", T.F(48, true), T.Primary, new RectangleF(0, 50, W, 100), StringAlignment.Center);
-            G.Text(g, "简体中文版  ·  一键安装", T.F(14, true), T.Primary, new RectangleF(0, 172, W, 24), StringAlignment.Center);
+            G.Text(g, "简体中文版安装器", T.F(14, true), T.Primary, new RectangleF(0, 172, W, 24), StringAlignment.Center);
         }
 
         void PaintPage(Graphics g, int p, float dx, float a)
