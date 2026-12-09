@@ -36,6 +36,22 @@ foreach ($dll in @("build\gloria_hook\version.dll", "build\gloria_ddraw\ddraw.dl
         throw "$dll not found. Run src\gloria_hook\build.ps1 and src\gloria_ddraw\build.ps1 first."
     }
 }
+# Pristine original files (scripts/images) come from work\orig_game, extracted from the CD2 image.
+# Never read them from an installed game folder: a patched install or a polluted backup_orig_* would
+# feed translated files back into the build.
+$origGameDir = Join-Path $repoRoot "work\orig_game"
+$cd2Image = Join-Path $repoRoot "Original Game Files\Gloria In Excelsis Deo CD2.mdf"
+if (-not (Test-Path (Join-Path $origGameDir "data")) -and (Test-Path $cd2Image)) {
+    & (Join-Path $repoRoot "tools\extract_orig_game.ps1") -CdImage $cd2Image -OutDir $origGameDir
+}
+if (Test-Path (Join-Path $origGameDir "data")) {
+    $origDataDir = Join-Path $origGameDir "data"
+    Write-Host "[OK] Using pristine originals from $origDataDir"
+} else {
+    $origDataDir = if (Test-Path (Join-Path $GameDir "backup_orig_sm")) { Join-Path $GameDir "backup_orig_sm" } else { Join-Path $GameDir "data" }
+    Write-Warning "work\orig_game not found (put the CD2 image in 'Original Game Files' or run tools\extract_orig_game.ps1). Falling back to $origDataDir; make sure it holds UNPATCHED files."
+}
+
 $hasWork = (Test-Path $chunkDir) -and (Test-Path $transDir)
 if (-not $hasWork) {
     Write-Warning "work\chunks / work\translated not found: building from the committed catalogs in locales\zh-CN only."
@@ -433,7 +449,7 @@ function Split-Lines([string]$text) {
     }
     return @($ls.ToArray(), $ss.ToArray())
 }
-$smSourceDir = if (Test-Path (Join-Path $GameDir "backup_orig_sm")) { Join-Path $GameDir "backup_orig_sm" } else { Join-Path $GameDir "data" }
+$smSourceDir = $origDataDir
 $origSmFiles = Get-ChildItem (Join-Path $smSourceDir "*.sm") | Sort-Object Name
 $rebuiltFiles = 0
 $totalReplacedLines = 0
@@ -574,8 +590,7 @@ Write-Catalog (Join-Path $localeDir "plain_zh_cn.tsv") $plainMap
 $plainFiles = @('staff0.sm','byulbram.sm','SMGAL.SM','LOGO.SM','PROLOG1.SM','PROLOG2.SM','title.sm','TITLE0.SM','title1.sm','title2.sm','title3.sm','title4.sm','TITLE5.SM','title6.sm','title7.sm','title8.sm','title9.sm','title10.sm','title11.sm','title12.sm','title13.sm')
 $plainRebuilt = 0
 foreach ($fn in $plainFiles) {
-    $srcPath = Join-Path $GameDir "backup_orig_sm\$fn"
-    if (-not (Test-Path $srcPath)) { $srcPath = Join-Path $GameDir "data\$fn" }
+    $srcPath = Join-Path $origDataDir $fn
     if (-not (Test-Path $srcPath)) { continue }
     $origText = $cp949.GetString([System.IO.File]::ReadAllBytes($srcPath))
     $lines, $seps = Split-Lines $origText
@@ -618,7 +633,7 @@ if ((Test-Path $shopSrc) -and (Test-Path $shopTr)) {
 }
 Write-Catalog (Join-Path $localeDir "shop_zh_cn.tsv") $shopMap
 $shopRebuilt = 0
-$shopDir = if (Test-Path (Join-Path $GameDir "backup_orig_sm")) { Join-Path $GameDir "backup_orig_sm" } else { Join-Path $GameDir "data" }
+$shopDir = $origDataDir
 foreach ($f in (Get-ChildItem $shopDir -Filter "*.sm" | Where-Object { $_.Name -match '(?i)-(foo|ite|wep)\d\.sm$|^item|^village' })) {
     $origText = $cp949.GetString([System.IO.File]::ReadAllBytes($f.FullName))
     $lines, $seps = Split-Lines $origText
@@ -649,7 +664,7 @@ Write-Host "[OK] Rebuilt $plainRebuilt plain-text Credits/Bonus .sm files and $s
 # ============================================================================
 # 3. Localized images, DLLs, font, optional BGM, WAV fix script, install/uninstall scripts
 # ============================================================================
-& (Join-Path $repoRoot "tools\build_images.ps1") -GameDir $GameDir
+& (Join-Path $repoRoot "tools\build_images.ps1") -GameDir $GameDir -OrigDataDir $origDataDir
 
 Copy-Item (Join-Path $repoRoot "build\gloria_hook\version.dll") (Join-Path $outDir "version.dll") -Force
 Copy-Item (Join-Path $repoRoot "build\gloria_ddraw\ddraw.dll")  (Join-Path $outDir "ddraw.dll")   -Force
@@ -669,6 +684,13 @@ if (Test-Path (Join-Path $musicSrc "track02.wav")) {
     Copy-Item (Join-Path $musicSrc "track*.wav") $musicOut -Force
     Write-Host "[OK] Bundled BGM from build\music"
 }
+
+# Files the patch adds that the original game does not have: never back them up, delete them on uninstall.
+$patchOnly = @("ui_zh_cn.tsv", "gloria_font.ttf", "gloria_font_OFL.txt")
+if (Test-Path (Join-Path $origGameDir "data")) {
+    $patchOnly = @(Get-ChildItem $outData -File | Where-Object { -not (Test-Path (Join-Path $origDataDir $_.Name)) } | ForEach-Object { $_.Name })
+}
+[System.IO.File]::WriteAllText((Join-Path $outDir "patch_new_files.txt"), (($patchOnly | Sort-Object) -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
 
 # Batch files must be CRLF + ASCII: cmd.exe misparses LF-only scripts.
 function Write-Bat([string]$path, [string]$text) {
@@ -728,7 +750,12 @@ if not exist "%TARGET%\backup_orig_sm" (
 )
 if not exist "%TARGET%\backup_orig_data" mkdir "%TARGET%\backup_orig_data"
 for %%F in ("%~dp0data\*") do (
-    if /i not "%%~xF"==".sm" if exist "%TARGET%\data\%%~nxF" if not exist "%TARGET%\backup_orig_data\%%~nxF" copy /y "%TARGET%\data\%%~nxF" "%TARGET%\backup_orig_data\" >nul
+    findstr /i /x /l /c:"%%~nxF" "%~dp0patch_new_files.txt" >nul 2>&1
+    if errorlevel 1 (
+        if /i not "%%~xF"==".sm" if exist "%TARGET%\data\%%~nxF" if not exist "%TARGET%\backup_orig_data\%%~nxF" copy /y "%TARGET%\data\%%~nxF" "%TARGET%\backup_orig_data\" >nul
+    ) else (
+        if exist "%TARGET%\backup_orig_data\%%~nxF" del /f /q "%TARGET%\backup_orig_data\%%~nxF" >nul 2>&1
+    )
 )
 
 echo [2/4] Installing No-CD + Windows 10/11 DirectDraw + Chinese hook DLLs...
@@ -779,6 +806,7 @@ if exist "%TARGET%\backup_orig_data" (
     xcopy /y /q "%TARGET%\backup_orig_data\*" "%TARGET%\data\" >nul
     rmdir /s /q "%TARGET%\backup_orig_data"
 )
+for /f "usebackq delims=" %%N in ("%~dp0patch_new_files.txt") do del /f /q "%TARGET%\data\%%N" 2>nul
 del /f /q "%TARGET%\version.dll" "%TARGET%\ddraw.dll" "%TARGET%\ddraw.ini" "%TARGET%\data\ui_zh_cn.tsv" "%TARGET%\data\gloria_font.ttf" "%TARGET%\data\gloria_font_OFL.txt" 2>nul
 echo [OK] Patch removed and original scripts/images restored (the music folder was kept).
 pause
