@@ -710,20 +710,6 @@ Copy-Item (Join-Path $repoRoot "build\gloria_ddraw\ddraw.dll")  (Join-Path $outD
 Copy-Item (Join-Path $repoRoot "tools\fix_wav_filenames.ps1")   (Join-Path $outDir "fix_wav_filenames.ps1") -Force
 Copy-Item (Join-Path $repoRoot "tools\extract_cd3_bgm.ps1")     (Join-Path $outDir "extract_cd3_bgm.ps1") -Force
 
-# One-click installer (CD1+CD2+CD3 -> game + BGM + patch). Built with the csc.exe that ships with
-# .NET Framework 4.x, so no Visual Studio is needed.
-$csc = @("$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe", "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe") |
-    Where-Object { Test-Path $_ } | Select-Object -First 1
-$setupSrc = Join-Path $repoRoot "src\gloria_setup"
-if ($csc) {
-    & $csc /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll `
-        "/win32manifest:$(Join-Path $setupSrc 'app.manifest')" "/win32icon:$(Join-Path $repoRoot 'assets\game.ico')" "/resource:$(Join-Path $repoRoot 'assets\logo_cn_alpha.png'),logo.png" `
-        "/out:$(Join-Path $outDir 'GloriaSetup.exe')" (Join-Path $setupSrc "GloriaSetup.cs") (Join-Path $setupSrc "SetupUI.cs")
-    if ($LASTEXITCODE -ne 0) { throw "GloriaSetup.exe failed to compile" }
-    Write-Host "[OK] Built GloriaSetup.exe"
-} else {
-    Write-Warning ".NET Framework 4 csc.exe not found: GloriaSetup.exe was not built (install_patch.bat still works)."
-}
 $fontSrc = Join-Path $repoRoot "assets\LXGWWenKaiMonoGBScreen.ttf"
 $licSrc  = Join-Path $repoRoot "assets\LXGWWenKai_OFL.txt"
 if (Test-Path $fontSrc) {
@@ -746,6 +732,35 @@ if (Test-Path (Join-Path $origGameDir "data")) {
     $patchOnly = @(Get-ChildItem $outData -File | Where-Object { -not (Test-Path (Join-Path $origDataDir $_.Name)) } | ForEach-Object { $_.Name })
 }
 [System.IO.File]::WriteAllText((Join-Path $outDir "patch_new_files.txt"), (($patchOnly | Sort-Object) -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
+
+# One-click installer (CD1+CD2+CD3 -> game + BGM + patch). Built with the csc.exe that ships with
+# .NET Framework 4.x, so no Visual Studio is needed. The patch (data\, DLLs, patch_new_files.txt) is
+# embedded as patch.zip so GloriaSetup.exe works on its own from any folder.
+$csc = @("$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe", "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe") |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+$setupSrc = Join-Path $repoRoot "src\gloria_setup"
+if ($csc) {
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $patchZip = Join-Path $repoRoot "build\gloria_setup_patch.zip"
+    if (Test-Path $patchZip) { Remove-Item $patchZip -Force }
+    $zip = [System.IO.Compression.ZipFile]::Open($patchZip, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $entries = @(Get-ChildItem $outData -File | ForEach-Object { @($_.FullName, "data/$($_.Name)") }) +
+            @("version.dll", "ddraw.dll", "patch_new_files.txt" | ForEach-Object { @((Join-Path $outDir $_), $_) })
+        for ($i = 0; $i -lt $entries.Count; $i += 2) {
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entries[$i], $entries[$i + 1], [System.IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally { $zip.Dispose() }
+    & $csc /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll `
+        "/win32manifest:$(Join-Path $setupSrc 'app.manifest')" "/win32icon:$(Join-Path $repoRoot 'assets\game.ico')" `
+        "/resource:$(Join-Path $repoRoot 'assets\logo_cn_alpha.png'),logo.png" "/resource:$patchZip,patch.zip" `
+        "/out:$(Join-Path $outDir 'GloriaSetup.exe')" (Join-Path $setupSrc "GloriaSetup.cs") (Join-Path $setupSrc "SetupUI.cs")
+    if ($LASTEXITCODE -ne 0) { throw "GloriaSetup.exe failed to compile" }
+    Remove-Item $patchZip -Force
+    Write-Host "[OK] Built GloriaSetup.exe (standalone, patch embedded)"
+} else {
+    Write-Warning ".NET Framework 4 csc.exe not found: GloriaSetup.exe was not built (install_patch.bat still works)."
+}
 
 # Batch files must be CRLF + ASCII: cmd.exe misparses LF-only scripts.
 function Write-Bat([string]$path, [string]$text) {
