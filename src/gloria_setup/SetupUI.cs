@@ -575,7 +575,7 @@ namespace GloriaSetup
                     inst.Stage = s => Ui(delegate { stageTitle = s; });
                     inst.Progress = (s, v) => Ui(delegate { stageDetail = s; progress.Target = v; });
                     inst.Confirm = AskFromWorker;
-                    inst.Run(c1, c2, c3, target, patchDir, sc);
+                    inst.Run(c1, c2, c3, target, sc);
                     scError = inst.ShortcutError;
                 }
                 catch (OperationCanceledException) { cancelled = true; }
