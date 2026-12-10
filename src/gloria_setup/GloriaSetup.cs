@@ -2,7 +2,7 @@
 // - CD2 (Setup_CD2.exe, InstallFactory archive): hergloria.exe, SMSound.dll, linker2.exe, data\*
 // - CD1 (Setup_Gloria.exe): voice / sound effect WAVs, opening AVI
 // - CD3: 23 Red Book audio tracks -> music\trackNN.wav (played by version.dll)
-// then copies the Chinese patch that sits next to this exe (data\, version.dll, ddraw.dll).
+// then installs the Chinese patch embedded in this exe as patch.zip (data\, version.dll, ddraw.dll).
 // Sources can be disc images (.mds/.mdf, .iso, .cue+.bin) or mounted / physical drives.
 // Written for C# 5 so the csc.exe that ships with .NET Framework 4.x can build it (no Visual Studio).
 using System;
@@ -402,7 +402,7 @@ namespace GloriaSetup
         public Func<string, bool> Confirm;
         static readonly Encoding Cp949 = Encoding.GetEncoding(949);
 
-        public void Run(string cd1, string cd2, string cd3, string target, string patchDir, bool shortcut)
+        public void Run(string cd1, string cd2, string cd3, string target, bool shortcut)
         {
             using (DiscSource s2 = DiscSource.Open(cd2))
             using (DiscSource s1 = DiscSource.Open(cd1))
@@ -453,7 +453,7 @@ namespace GloriaSetup
 
                 BeginStage("正在安装中文补丁", 0.97, 1.0);
                 Log("安装中文补丁…");
-                ApplyPatch(patchDir, target);
+                ApplyPatch(target);
                 Directory.CreateDirectory(Path.Combine(target, "savedata"));
                 if (shortcut) CreateShortcut(target);
                 Report("完成", 1);
@@ -578,39 +578,54 @@ namespace GloriaSetup
             }
         }
 
-        void ApplyPatch(string patchDir, string target)
+        // The patch is embedded in this exe as patch.zip (data/*, version.dll, ddraw.dll, patch_new_files.txt).
+        void ApplyPatch(string target)
         {
-            string pData = Path.Combine(patchDir, "data");
-            if (!Directory.Exists(pData) || !File.Exists(Path.Combine(patchDir, "version.dll")))
-                throw new Exception("安装器旁边找不到补丁文件（data 文件夹和 version.dll）。请把整个补丁包解压后再运行。");
-            var newFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            string listPath = Path.Combine(patchDir, "patch_new_files.txt");
-            if (File.Exists(listPath))
-                foreach (string l in File.ReadAllLines(listPath)) if (l.Trim().Length > 0) newFiles.Add(l.Trim());
-
-            string tData = Path.Combine(target, "data");
-            string bSm = Path.Combine(target, "backup_orig_sm"), bData = Path.Combine(target, "backup_orig_data");
-            Directory.CreateDirectory(bSm); Directory.CreateDirectory(bData);
-            string[] files = Directory.GetFiles(pData);
-            int i = 0;
-            foreach (string f in files)
+            Stream res = Assembly.GetExecutingAssembly().GetManifestResourceStream("patch.zip");
+            if (res == null) throw new Exception("安装器内没有补丁数据，请用构建脚本重新生成 GloriaSetup.exe。");
+            using (ZipArchive zip = new ZipArchive(res, ZipArchiveMode.Read))
             {
-                string name = Path.GetFileName(f);
-                string dest = Path.Combine(tData, name);
-                // keep the originals so uninstall_patch.bat can restore them
-                if (File.Exists(dest) && !newFiles.Contains(name))
+                var newFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                ZipArchiveEntry list = zip.GetEntry("patch_new_files.txt");
+                if (list != null)
+                    using (StreamReader r = new StreamReader(list.Open(), Encoding.ASCII))
+                        foreach (string l in r.ReadToEnd().Split('\r', '\n')) if (l.Trim().Length > 0) newFiles.Add(l.Trim());
+
+                string tData = Path.Combine(target, "data");
+                string bSm = Path.Combine(target, "backup_orig_sm"), bData = Path.Combine(target, "backup_orig_data");
+                Directory.CreateDirectory(tData); Directory.CreateDirectory(bSm); Directory.CreateDirectory(bData);
+                var entries = new List<ZipArchiveEntry>();
+                foreach (ZipArchiveEntry e in zip.Entries) if (e.Name.Length > 0) entries.Add(e);
+                int i = 0, dataCount = 0;
+                foreach (ZipArchiveEntry e in entries)
                 {
-                    string bak = Path.Combine(name.EndsWith(".sm", StringComparison.OrdinalIgnoreCase) ? bSm : bData, name);
-                    if (!File.Exists(bak)) File.Copy(dest, bak);
+                    string full = e.FullName.Replace('\\', '/');
+                    string name = e.Name, dest;
+                    if (full.StartsWith("data/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        dest = Path.Combine(tData, name);
+                        // keep the originals so uninstall_patch.bat can restore them
+                        if (File.Exists(dest) && !newFiles.Contains(name))
+                        {
+                            string bak = Path.Combine(name.EndsWith(".sm", StringComparison.OrdinalIgnoreCase) ? bSm : bData, name);
+                            if (!File.Exists(bak)) File.Copy(dest, bak);
+                        }
+                        dataCount++;
+                    }
+                    else if (name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) dest = Path.Combine(target, name);
+                    else continue;
+                    if (File.Exists(dest)) File.SetAttributes(dest, FileAttributes.Normal);
+                    using (Stream src = e.Open())
+                    using (FileStream dst = new FileStream(dest, FileMode.Create, FileAccess.Write))
+                        src.CopyTo(dst);
+                    if ((++i & 31) == 0) Report(name, (double)i / entries.Count);
                 }
-                File.Copy(f, dest, true);
-                if ((++i & 31) == 0) Report(name, (double)i / files.Length);
+                if (dataCount == 0 || !File.Exists(Path.Combine(target, "version.dll")))
+                    throw new Exception("安装器内的补丁数据不完整，请重新构建 GloriaSetup.exe。");
+                string ini = Path.Combine(target, "ddraw.ini");
+                if (File.Exists(ini)) File.Delete(ini);
+                Log(string.Format("  已安装 {0} 个补丁文件", dataCount));
             }
-            File.Copy(Path.Combine(patchDir, "version.dll"), Path.Combine(target, "version.dll"), true);
-            File.Copy(Path.Combine(patchDir, "ddraw.dll"), Path.Combine(target, "ddraw.dll"), true);
-            string ini = Path.Combine(target, "ddraw.ini");
-            if (File.Exists(ini)) File.Delete(ini);
-            Log(string.Format("  已安装 {0} 个补丁文件", files.Length));
         }
 
         public string ShortcutError;   // shown to the user on the done page

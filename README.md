@@ -40,7 +40,7 @@ pwsh -File tools\build_full_patch.ps1 -GameDir "C:\Program Files (x86)\hergloria
 
 发布：用 `pwsh -File tools\build_full_patch.ps1 -Release` 构建（不打包 CD3 音乐），把 `build\full_patch` 压缩后发布。补丁包含汉化脚本、图片、UI 词典、字体、两个 DLL 和一体化安装器，不含任何原版文件。
 
-玩家安装（推荐）：以管理员身份运行 `GloriaSetup.exe`，分别选择 CD1、CD2、CD3（镜像 `.mds`/`.mdf`/`.iso`/`.cue`，或已插入/挂载的光驱盘符），安装器会从光盘安装游戏到 `C:\Program Files (x86)\hergloria`、提取 CD3 背景音乐并打上补丁，同时创建桌面快捷方式。补丁包旁边或 `Original Game Files` 里的镜像、已插入的光盘会自动识别。`GloriaSetup.exe` 由构建脚本用 Windows 自带的 .NET Framework 4 `csc.exe` 编译，不需要 Visual Studio。
+玩家安装（推荐）：以管理员身份运行 `GloriaSetup.exe`，分别选择 CD1、CD2、CD3（镜像 `.mds`/`.mdf`/`.iso`/`.cue`，或已插入/挂载的光驱盘符），安装器会从光盘安装游戏到 `C:\Program Files (x86)\hergloria`、提取 CD3 背景音乐并打上补丁，同时创建桌面快捷方式。补丁包旁边或 `Original Game Files` 里的镜像、已插入的光盘会自动识别。`GloriaSetup.exe` 由构建脚本用 Windows 自带的 .NET Framework 4.5+ `csc.exe` 编译（不需要 Visual Studio），补丁数据已嵌入 exe，可单独拷到任意位置运行。
 
 已经装好游戏的玩家也可以继续用 `install_patch.bat`，BGM 用 `extract_bgm.bat` 从自己的 CD3 镜像提取。
 
