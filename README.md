@@ -20,7 +20,7 @@
 
 ## 从源码构建
 
-前置依赖：Windows + PowerShell 7（`pwsh`）+ Visual Studio 2022 Build Tools（x86 MSVC `cl.exe`）。以下命令均在仓库根目录执行：
+前置依赖：Windows + PowerShell 7（`pwsh`）+ Visual Studio 2019/2022 任意版本（需“使用 C++ 的桌面开发”工作负载，脚本通过 `vswhere` 自动定位；也可用环境变量 `GLORIA_VCVARSALL` 指定 `vcvarsall.bat`）。以下命令均在仓库根目录执行：
 
 ```powershell
 # 1. 编译自研 16 位 DirectDraw 兼容层与免 CD/中文 Hook DLL
@@ -30,11 +30,23 @@ pwsh -File src\gloria_hook\build.ps1
 # 2. （可选）从原版 CD3 镜像提取 23 首 BGM 到 build\music\
 pwsh -File tools\extract_cd3_bgm.ps1
 
-# 3. 合并翻译并生成完整补丁包到 build\full_patch\
-pwsh -File tools\build_full_patch.ps1
+# 3. 校验原版 exe、合并译文、生成本地化图片与完整补丁包到 build\full_patch\
+pwsh -File tools\build_full_patch.ps1 -GameDir "C:\Program Files (x86)\hergloria"
 ```
 
-安装到默认目录 `C:\Program Files (x86)\hergloria`：右键以管理员身份运行 `build\full_patch\install_patch.bat`（首次安装会自动备份原版 `.sm` 脚本至 `backup_orig_sm\`）。卸载还原请以管理员身份运行 `build\full_patch\uninstall_patch.bat`。
+- 译文以仓库内 `locales/zh-CN/*.tsv` 为准，干净 clone 无需 `work/` 即可构建；本地 `work/translated` 存在时只做增量覆盖，并把合并结果写回 `locales`。
+- 原版脚本与图片从 `Original Game Files\Gloria In Excelsis Deo CD2.mdf` 自动解出到 `work\orig_game\`（也可手动运行 `tools\extract_orig_game.ps1`），不再读取游戏目录里可能已被汉化污染的 `backup_orig_*`。
+- `build\music` 存在时会一并打进 `build\full_patch\music\`（仅供本机安装，请勿分发版权音轨）。
+
+发布：用 `pwsh -File tools\build_full_patch.ps1 -Release` 构建（不打包 CD3 音乐），把 `build\full_patch` 压缩后发布。补丁包含汉化脚本、图片、UI 词典、字体、两个 DLL 和一体化安装器，不含任何原版文件。
+
+玩家安装（推荐）：以管理员身份运行 `GloriaSetup.exe`，分别选择 CD1、CD2、CD3（镜像 `.mds`/`.mdf`/`.iso`/`.cue`，或已插入/挂载的光驱盘符），安装器会从光盘安装游戏到 `C:\Program Files (x86)\hergloria`、提取 CD3 背景音乐并打上补丁，同时创建桌面快捷方式。补丁包旁边或 `Original Game Files` 里的镜像、已插入的光盘会自动识别。`GloriaSetup.exe` 由构建脚本用 Windows 自带的 .NET Framework 4.5+ `csc.exe` 编译（不需要 Visual Studio），补丁数据已嵌入 exe，可单独拷到任意位置运行。
+
+已经装好游戏的玩家也可以继续用 `install_patch.bat`，BGM 用 `extract_bgm.bat` 从自己的 CD3 镜像提取。
+
+安装：把 `build\full_patch` 整个文件夹拷给玩家，右键以管理员身份运行 `install_patch.bat`（自动查找游戏目录，也可把游戏目录拖到 bat 上；会校验 exe 版本，首次安装把原版 `.sm` 与被替换的图片备份到 `backup_orig_sm\`、`backup_orig_data\`）。卸载：以管理员身份运行 `uninstall_patch.bat`，还原全部原版脚本与图片。
+
+运行日志：`%TEMP%\gloria_hook.log`（补丁是否生效、各 Hook 是否成功，排查问题先看这里）。
 
 ## 仓库目录与文档导航
 

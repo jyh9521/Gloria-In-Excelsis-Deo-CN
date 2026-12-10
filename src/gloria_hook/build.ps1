@@ -4,13 +4,11 @@ $repoRoot = Resolve-Path (Join-Path $scriptDir "..\..")
 $outDir = Join-Path $repoRoot "build\gloria_hook"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-$vcvars = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat"
-if (-not (Test-Path $vcvars)) {
-    throw "vcvarsall.bat not found at $vcvars"
-}
+. (Join-Path $repoRoot "tools\find_vcvars.ps1")
+$vcvars = Find-VcVarsAll
+Write-Host "Using $vcvars"
 
 $cpp = Join-Path $scriptDir "version_proxy.cpp"
-$def = Join-Path $scriptDir "version.def"
 $outDll = Join-Path $outDir "version.dll"
 $outObj = Join-Path $outDir "version_proxy.obj"
 
