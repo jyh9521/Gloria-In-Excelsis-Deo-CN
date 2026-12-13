@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -191,12 +192,109 @@ static size_t DbcsFind(const std::string& s, char ch, size_t from = 0) {
     return std::string::npos;
 }
 
+// True when `suffix` ends `s` exactly on a DBCS character boundary
+static bool DbcsEndsWith(const std::string& s, const char* suffix) {
+    size_t sl = strlen(suffix);
+    if (s.size() <= sl || s.compare(s.size() - sl, sl, suffix) != 0) return false;
+    size_t cut = s.size() - sl;
+    size_t i = 0;
+    while (i < cut) i += DbcsCharLen(s, i);
+    return i == cut;
+}
+
+// Korean particles the engine appends to a name before a fixed sentence tail
+// (0x00516B1F picks 을/를, 0x00516BAC picks 으로/로 from the last syllable's final consonant)
+static const char* const kKrParticles[] = {
+    "\xC0\xB8\xB7\xCE", "\xB7\xCE", "\xC0\xBB", "\xB8\xA6",               // 으로 로 을 를
+    "\xC0\xCC", "\xB0\xA1", "\xC0\xBA", "\xB4\xC2", "\xC0\xC7",           // 이 가 은 는 의
+    "\xBF\xA1", "\xBF\xCD", "\xB0\xFA", "\xB5\xB5",                       // 에 와 과 도
+};
+
+static std::wstring TranslateOrDecode(const char* s, int len);
+
+// Sentences the exe builds at run time: fixed head + name(s) + particle + fixed tail.
+// Each piece is in the dictionary on its own, but the joined line never is, and the
+// token fallback used to print the untranslated parts as GBK mojibake.
+struct ComposeRule {
+    const char* head;        // CP949
+    const char* tail;        // CP949
+    bool list;               // middle is "A, B, C"
+    int particles;           // how many of kKrParticles may end the middle (0 = none)
+    const wchar_t* pre;
+    const wchar_t* post;
+};
+static const ComposeRule kComposeRules[] = {
+    // 0x00493347: "오늘은 " + 재료 목록 + (으)로 + " 만든 요리예요!" (Remian's cooking)
+    { "\xBF\xC0\xB4\xC3\xC0\xBA ", " \xB8\xB8\xB5\xE7 \xBF\xE4\xB8\xAE\xBF\xB9\xBF\xE4!", true, 2, L"今天是用", L"做的料理！" },
+    { "\xBF\xC0\xB4\xC3\xC0\xBA ", " \xB8\xB8\xB5\xE7 \xBF\xE4\xB8\xAE\xBF\xB9\xBF\xE4.", true, 2, L"今天是用", L"做的料理。" },
+    // 0x004FBF4E: "무기를 " + 무기 + (으)로 + " 바꿨습니다."
+    { "\xB9\xAB\xB1\xE2\xB8\xA6 ", " \xB9\xD9\xB2\xE5\xBD\xC0\xB4\xCF\xB4\xD9.", false, 2, L"武器换成了", L"" },
+    // 0x00480B72 / 0x0048295D: 품목 + 을/를 + " 구입하겠습니까?" / " 파시겠습니까?"
+    { "", " \xB1\xB8\xC0\xD4\xC7\xCF\xB0\xDA\xBD\xC0\xB4\xCF\xB1\xEE?", false, 4, L"要购买", L"吗？" },
+    { "", " \xC6\xC4\xBD\xC3\xB0\xDA\xBD\xC0\xB4\xCF\xB1\xEE?", false, 4, L"要出售", L"吗？" },
+    // 0x004FB31F: 아이템 + 을/를 + " 사용하였습니다."
+    { "", " \xBB\xE7\xBF\xEB\xC7\xCF\xBF\xB4\xBD\xC0\xB4\xCF\xB4\xD9.", false, 4, L"使用了", L"" },
+    // 0x00510FF6: 금액 + "GP를 얻었습니다"
+    { "", "GP\xB8\xA6 \xBE\xF2\xBE\xFA\xBD\xC0\xB4\xCF\xB4\xD9", false, 0, L"获得了", L"GP" },
+};
+
+static bool TranslateComposite(const std::string& key, std::wstring& out) {
+    for (const auto& r : kComposeRules) {
+        size_t hl = strlen(r.head);
+        size_t tl = strlen(r.tail);
+        if (key.size() <= hl + tl) continue;
+        if (key.compare(0, hl, r.head) != 0) continue;
+        if (!DbcsEndsWith(key, r.tail)) continue;
+        std::string mid = key.substr(hl, key.size() - hl - tl);
+        for (int k = 0; k < r.particles; ++k) {
+            if (DbcsEndsWith(mid, kKrParticles[k])) {
+                mid.resize(mid.size() - strlen(kKrParticles[k]));
+                break;
+            }
+        }
+        while (!mid.empty() && mid.back() == ' ') mid.pop_back();
+        if (mid.empty()) continue;
+
+        std::wstring midW;
+        if (r.list) {
+            size_t pos = 0;
+            while (pos <= mid.size()) {
+                size_t comma = DbcsFind(mid, ',', pos);
+                if (comma == std::string::npos) comma = mid.size();
+                size_t a = pos;
+                while (a < comma && mid[a] == ' ') ++a;
+                if (comma > a) {
+                    if (!midW.empty()) midW += L"、";
+                    midW += TranslateOrDecode(mid.data() + a, static_cast<int>(comma - a));
+                }
+                pos = comma + 1;
+            }
+        } else {
+            midW = TranslateOrDecode(mid.data(), static_cast<int>(mid.size()));
+        }
+        out = std::wstring(r.pre) + midW + r.post;
+        return true;
+    }
+    return false;
+}
+
+// Unknown "<name><particle>" token: translate the name and drop the particle
+static bool LookupWithoutParticle(const std::string& tok, std::wstring& out) {
+    for (const char* p : kKrParticles) {
+        if (DbcsEndsWith(tok, p) && LookupUiExactOrTrim(tok.substr(0, tok.size() - strlen(p)), out)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static std::wstring TranslateOrDecode(const char* s, int len) {
     if (!s || len <= 0) return {};
     if (!g_uiMap.empty()) {
         std::string key(s, static_cast<size_t>(len));
         std::wstring hit;
         if (LookupUiExactOrTrim(key, hit)) return hit;
+        if (TranslateComposite(key, hit)) return hit;
 
         // Numbered list prefix: "1. ..." .. "9. ..." (Save/Load slots!)
         if (key.size() >= 4 && key[0] >= '0' && key[0] <= '9' && key[1] == '.' && key[2] == ' ') {
@@ -336,7 +434,7 @@ static std::wstring TranslateOrDecode(const char* s, int len) {
                             if (nextSp == std::string::npos) nextSp = phrase.size();
                             std::string tok = phrase.substr(tpos, nextSp - tpos);
                             std::wstring tokW;
-                            if (LookupUiExactOrTrim(tok, tokW)) {
+                            if (LookupUiExactOrTrim(tok, tokW) || LookupWithoutParticle(tok, tokW)) {
                                 out += tokW;
                             } else {
                                 out += DecodeToWide(936, tok.data(), static_cast<int>(tok.size()));
@@ -742,9 +840,78 @@ typedef BOOL (WINAPI *PFN_GloriaUnmapCursorPos)(int*, int*);
 static PFN_GloriaMapCursorPos   g_mapCursorPos   = nullptr;
 static PFN_GloriaUnmapCursorPos g_unmapCursorPos = nullptr;
 
+// ----------------------------------------------------------------------------
+// Keyboard mode: the engine draws its own pointer sprite at the cursor position
+// (system cursor is hidden by ShowCursor(FALSE) at 0x0047A38F). While the player
+// uses the keyboard that sprite is skipped; any real mouse movement or click
+// brings it back.
+// ----------------------------------------------------------------------------
+static volatile bool g_kbMode = false;
+static POINT g_kbAnchor   = {};                  // real screen position when keyboard mode began
+static POINT g_lastGamePt = { -10000, -10000 };  // last cursor position handed to the game
+
+static void EnterKeyboardMode() {
+    POINT pt;
+    if (GetCursorPos(&pt)) {
+        g_kbAnchor = pt;
+        g_kbMode = true;
+    }
+}
+
+// Called with the sprite position the engine passes to its blitters (map coordinates)
+static BOOL __stdcall ShouldHideCursorSprite(int x, int y) {
+    if (!g_kbMode) return FALSE;
+    int sx = x - *reinterpret_cast<volatile int*>(0x00541568);   // camera X
+    int sy = y - *reinterpret_cast<volatile int*>(0x0054156C);   // camera Y
+    return (sx == g_lastGamePt.x && sy == g_lastGamePt.y) ? TRUE : FALSE;
+}
+
+// 0x0051656C DrawSprite(x=eax, y=edx, sprite=ecx): register args, plain ret
+static __declspec(naked) void Trampoline_DrawSprite() {
+    __asm {
+        pushad
+        push edx
+        push eax
+        call ShouldHideCursorSprite
+        test eax, eax
+        popad
+        jnz skip_sprite
+        push ebp
+        mov ebp, esp
+        add esp, -0x18
+        push 0x00516572
+        ret
+    skip_sprite:
+        ret
+    }
+}
+
+// 0x00516120 DrawSpriteEx(x=eax, y=edx, ecx, 2 stack args): ret 8
+static __declspec(naked) void Trampoline_DrawSpriteEx() {
+    __asm {
+        pushad
+        push edx
+        push eax
+        call ShouldHideCursorSprite
+        test eax, eax
+        popad
+        jnz skip_sprite_ex
+        push ebp
+        mov ebp, esp
+        add esp, -0x1C
+        push 0x00516126
+        ret
+    skip_sprite_ex:
+        ret 8
+    }
+}
+
 static BOOL WINAPI Hook_GetCursorPos(LPPOINT lpPoint) {
     BOOL ok = GetCursorPos(lpPoint);
     if (!ok || !lpPoint) return ok;
+    if (g_kbMode && (abs(lpPoint->x - g_kbAnchor.x) > 2 || abs(lpPoint->y - g_kbAnchor.y) > 2)) {
+        g_kbMode = false;
+    }
     if (!g_mapCursorPos) {
         HMODULE hDd = GetModuleHandleA("ddraw.dll");
         if (hDd) {
@@ -755,6 +922,7 @@ static BOOL WINAPI Hook_GetCursorPos(LPPOINT lpPoint) {
     if (g_mapCursorPos) {
         g_mapCursorPos(lpPoint);
     }
+    g_lastGamePt = *lpPoint;
     return TRUE;
 }
 
@@ -771,7 +939,13 @@ static BOOL WINAPI Hook_SetCursorPos(int X, int Y) {
             return TRUE; // Window not focused or not ready: safe no-op
         }
     }
-    return SetCursorPos(X, Y);
+    BOOL ok = SetCursorPos(X, Y);
+    // The engine moves the cursor itself for keyboard menu navigation: not a mouse move
+    if (ok && g_kbMode) {
+        g_kbAnchor.x = X;
+        g_kbAnchor.y = Y;
+    }
+    return ok;
 }
 
 // Resolve CP949 audio path across ALL Windows locales (ko-KR / zh-CN / ja-JP / en-US):
@@ -823,6 +997,21 @@ static VOID WINAPI Hook_Sleep(DWORD dwMilliseconds) {
 static BOOL WINAPI Hook_PeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg) {
     g_lastPumpTick = GetTickCount();
     BOOL ok = PeekMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
+    if (ok && lpMsg && (wRemoveMsg & PM_REMOVE) != 0) {
+        switch (lpMsg->message) {
+        case WM_KEYDOWN:
+            EnterKeyboardMode();
+            break;
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+        case WM_MOUSEWHEEL:
+            g_kbMode = false;
+            break;
+        default:
+            break;
+        }
+    }
     if (ok && lpMsg && (wRemoveMsg & PM_REMOVE) != 0 && g_lastSndWasVoice) {
         bool isSkipInput = (lpMsg->message == WM_LBUTTONDOWN) ||
                            (lpMsg->message == WM_KEYDOWN && (lpMsg->wParam == VK_SPACE || lpMsg->wParam == VK_RETURN));
@@ -948,6 +1137,17 @@ static bool ApplyVerifiedPatches() {
     DWORD relLoadOpt = reinterpret_cast<DWORD>(&Trampoline_SafeLoadOption) - (0x0052043C + 5);
     memcpy(rep_loadopt + 1, &relLoadOpt, 4);
 
+    // Hide the engine's pointer sprite in keyboard mode (sprite blitters' prologues)
+    static const BYTE exp_sprite[]   = { 0x55, 0x8B, 0xEC, 0x83, 0xC4, 0xE8 }; // 0x0051656C
+    BYTE rep_sprite[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
+    DWORD relSprite = reinterpret_cast<DWORD>(&Trampoline_DrawSprite) - (0x0051656C + 5);
+    memcpy(rep_sprite + 1, &relSprite, 4);
+
+    static const BYTE exp_spriteex[] = { 0x55, 0x8B, 0xEC, 0x83, 0xC4, 0xE4 }; // 0x00516120
+    BYTE rep_spriteex[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
+    DWORD relSpriteEx = reinterpret_cast<DWORD>(&Trampoline_DrawSpriteEx) - (0x00516120 + 5);
+    memcpy(rep_spriteex + 1, &relSpriteEx, 4);
+
     // Center-align all TMenu items (0x0051D58B: call 0x0051D00C)
     static const BYTE exp_menuc[] = { 0xE8, 0x7C, 0xFA, 0xFF, 0xFF };
     BYTE rep_menuc[5] = { 0xE8, 0, 0, 0, 0 };
@@ -972,6 +1172,8 @@ static bool ApplyVerifiedPatches() {
         { "UX_OptionMenuCapture",    0x0051FC22, sizeof(exp_optch),   exp_optch,   rep_optch   },
         { "Compat_SafeLoadOption",   0x0052043C, sizeof(exp_loadopt), exp_loadopt, rep_loadopt },
         { "UX_OptionMenuStayLoop",   0x00520BB3, sizeof(exp_optloop), exp_optloop, rep_optloop },
+        { "UX_HidePointerSprite",    0x0051656C, sizeof(exp_sprite),   exp_sprite,   rep_sprite   },
+        { "UX_HidePointerSpriteEx",  0x00516120, sizeof(exp_spriteex), exp_spriteex, rep_spriteex },
     };
 
     for (const auto& p : patches) {

@@ -360,7 +360,10 @@ $dlgCmdRegex = [regex]'^\s*(talk|add talk|대사준비|add monologue)\s*\('
 # - add talk (a player choice, spoken as one line) always ends a block
 # - talk / 대사준비 / add monologue end a block when the next statement is not the same command;
 #   a line followed by the same command is a sentence wrapped onto the next line and stays as is
-function Complete-Sentence([string]$cmd, [string]$zh, [string[]]$lines, [int]$idx) {
+# Labels are not story text and never end with a full stop when they are a single clause:
+# signposts and place names, sound words, menu/action choices and system messages (see Test-LabelText).
+function Complete-Sentence([string]$cmd, [string]$kr, [string]$zh, [string[]]$lines, [int]$idx) {
+    if (Test-LabelText $cmd $kr) { return Remove-FinalStop $zh }
     if ($cmd -notin @('talk', 'add talk', '대사준비', 'add monologue')) { return $zh }
     $t = $zh.TrimEnd()
     if ($t.Length -eq 0) { return $zh }
@@ -379,6 +382,45 @@ function Complete-Sentence([string]$cmd, [string]$zh, [string[]]$lines, [int]$id
     if ($last -eq [char]0xFF0C) { return $t.Substring(0, $t.Length - 1) + '。' }   # trailing '，'
     if ([int]$last -ge 0x4E00 -and [int]$last -le 0x9FFF) { return $t + '。' }
     return $zh
+}
+
+$soundWords = @('똑똑', '꼬르륵', '웅성웅성', '웅성', '소근소근')
+
+# True for text that is not a spoken/narrated sentence (judged on the Korean source):
+# - String.Add: system messages ("@7 진주반지를 얻었습니다.")
+# - add talk: action choices in plain form ("여행을 계속한다.", "뺨을 때린다.") and bare labels
+#   ("프로그램 종료", "이벤트 : 공주의 결혼식"); spoken choices ("그럼 전 이만 가볼께요.") stay story text
+# - add monologue: signposts ("남쪽 : 제드", "바이란 입구", "장비변경: 파밀라") and sound words ("웅성웅성")
+function Test-LabelText([string]$cmd, [string]$kr) {
+    $k = $kr.Trim()
+    switch ($cmd) {
+        'String.Add' { return $true }
+        'add talk' {
+            if ($k.Contains('..') -or $k.Contains(',')) { return $false }   # '그럼 전 이만 가볼께요,' is spoken
+            $core = $k.TrimEnd('.').TrimEnd()
+            if ($core -match '([\uAC00-\uD7A3])다$') {
+                $prev = $Matches[1]
+                # 계속한다 / 들른다 / 않는다: final consonant ㄴ before 다; 란다 / 단다 are spoken endings
+                return (((([int][char]$prev) - 0xAC00) % 28 -eq 4) -and $prev -notin @('란', '단'))
+            }
+            if ($k -match '[.!?~]') { return $false }
+            return ($k -notmatch '(요|다|께|죠|까|지|야|어|네)$')
+        }
+        'add monologue' {
+            if ($k -match '[.!?~,]') { return $false }
+            return ($k.Contains(':') -or $k -match '입구$' -or $k -in $soundWords)
+        }
+    }
+    return $false
+}
+
+# Drop a final '。' from a single clause (no other sentence punctuation inside); keeps padding spaces
+function Remove-FinalStop([string]$zh) {
+    $t = $zh.TrimEnd()
+    if ($t.Length -lt 2 -or $t[$t.Length - 1] -ne [char]0x3002) { return $zh }
+    $body = $t.Substring(0, $t.Length - 1)
+    if ($body -match '[，。！？；…、,!?;]') { return $zh }
+    return $body + $zh.Substring($t.Length)
 }
 
 # ----------------------------------------------------------------------------
@@ -577,7 +619,7 @@ foreach ($f in $origSmFiles) {
             if ($m.Success -and $m.Groups[2].Value -match '[\uAC00-\uD7A3]') {
                 $kr = $m.Groups[2].Value
                 if ($smMap.ContainsKey($kr)) {
-                    $zhLine = Complete-Sentence $m.Groups['cmd'].Value $smMap[$kr] $lines $idx
+                    $zhLine = Complete-Sentence $m.Groups['cmd'].Value $kr $smMap[$kr] $lines $idx
                     $bPre = $cp949.GetBytes($m.Groups[1].Value + '"')
                     $bTxt = $cp936Safe.GetBytes($zhLine)
                     $bSuf = $cp949.GetBytes('"' + $m.Groups[3].Value)

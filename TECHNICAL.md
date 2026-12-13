@@ -35,6 +35,8 @@
 - `hergloria.exe` calls `IDirectDraw2::SetDisplayMode(w, h, 16, 0, 0)` at `0x00479A13` (errors with `16bit 모드 실패` on failure) and checks `GetPixelFormat` for RGB565 (`0xF800`) or RGB555 (`0x7C00`) at `0x0047A2FE..0x0047A329`.
 - In windowed mode (`[0x0054ADA0] == 0`), `0x0047CE39` checks `GetDeviceCaps(hdc, BITSPIXEL) == 16`, failing with `창모드는 하이컬러 모드에서만 사용가능합니다.` on 32-bit Windows 10/11 desktops.
 - Solution: Custom lightweight 16-bit RGB565 `ddraw.dll` (`src/gloria_ddraw/ddraw_wrapper.cpp`) backed by top-down `BI_BITFIELDS` RGB565 `CreateDIBSection` surfaces with aspect-ratio-preserving `StretchBlt`, resizable window, `Alt+Enter` borderless fullscreen, and `Gloria_MapCursorPos` exported for `GetCursorPos` scaling. Verified in-game (windowed, maximized, and `Alt+Enter` fullscreen).
+- Edge scrolling: the field scroll (`0x004BB049..`) only fires at `x<=0`, `x>=639`, `y<=0`, `y>=479`. With letterboxing or a window the real cursor leaves the client area before reaching the last row, so `Gloria_MapCursorPos` clamps a cursor up to 64 px outside the picture onto its edge.
+- Keyboard mode: the game hides the system cursor and draws its own pointer sprite. A key press (`PeekMessageA` `WM_KEYDOWN`) enters keyboard mode, and the two sprite routines skip the sprite drawn exactly at the last mapped cursor position; mouse movement over 2 px or a click leaves it.
 - Note on `cnc-ddraw` (discarded): `hergloria.exe` hosts a hidden `TMediaPlayer` child control on its Delphi `TForm`, causing `cnc-ddraw` scaling issues; replaced completely with our self-contained `ddraw.dll`.
 
 ### 4. Dual text rendering pipeline & DPI scaling (`verified`)
@@ -44,6 +46,7 @@
 - Light text drawn through `ExtTextOutA` / `DrawTextA` gets an 8-way 1px black outline; TMenu items are re-centered (`UX_MenuCenterItems`).
 - Borland Delphi 5 PE sets `OriginalFirstThunk = 0`, so `FirstThunk` holds resolved runtime pointers by `DllMain`; IAT hooks must patch verified exact IAT VAs directly rather than walking `FirstThunk` as name RVAs.
 - Runtime UI dictionary (`data\ui_zh_cn.tsv`) translates `hergloria.exe` Korean strings at GDI measure/draw time without modifying internal keys or risking fixed-buffer overflow.
+- Sentences the exe joins at run time (fixed head + name(s) + josa from `0x00516B1F` 을/를 / `0x00516BAC` 으로/로 + fixed tail, e.g. `0x00493347` cooking result, `0x00480B72` buy prompt, `0x004FB31F` item use, `0x00510FF6` GP gain) are never in the dictionary as a whole. `TranslateComposite` matches head/tail, strips the josa, translates the middle (comma lists joined with `、`); unknown `<name><josa>` tokens fall back to the name without the josa. Previously the untranslated pieces were decoded as GBK, which showed as mojibake.
 
 ### 5. Focus-loss termination, Indeo AVI, MCI & CD3 BGM (`verified`)
 - `Opening.avi` uses 1994 Intel Indeo 3.2 (`IV32`), removed from Windows 10/11; `0x00478CEC` (`PlayOpeningAVI`) enters an infinite `TMediaPlayer.GetMode` loop raising `No MCI device open`. Patched to return immediately.
@@ -71,12 +74,14 @@ Target: `hergloria.exe` (SHA-256 `13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4
 | `Font_DisableBitmapCfg` | `0x0047E2DA` | `C6 43 03 01` | `C6 43 03 00` | Set `g_config.useCustomFont = 0` |
 | `Font_ForceGDI_Large` | `0x0051D038` | `74 37` | `EB 37` | Always route large text to GDI `TCanvas.TextOut` |
 | `Font_ForceGDI_Small` | `0x0051D1A0` | `74 37` | `EB 37` | Always route small text to GDI `TCanvas.TextOut` |
+| `UX_HidePointerSpriteEx` | `0x00516120` | `55 8B EC 83 C4 E4` | `E9 <rel32> 90` | Sprite draw (`ret 8` variant): skip the pointer sprite at the cursor position in keyboard mode |
+| `UX_HidePointerSprite` | `0x0051656C` | `55 8B EC 83 C4 E8` | `E9 <rel32> 90` | Sprite draw (`0x0048E6D4` field pointer, `0x0050B178` battle pointer): skip the pointer sprite in keyboard mode |
 | `UX_MenuCenterItems` | `0x0051D58B` | `E8 7C FA FF FF` | `E8 <rel32>` | Wrap TMenu item draw call to center labels |
 | `UX_OptionMenuCapture` | `0x0051FC22` | `E8 B9 EE FF FF` | `E8 <rel32>` | Capture the Option menu choice |
 | `Compat_SafeLoadOption` | `0x0052043C` | `E8 2F E5 FF FF` | `E8 <rel32>` | After `LoadOption`, reset game mode `[0x0054ADB1]` to title (original bug: saving in-game stores mode 2 in `Option.set` and the next launch crashes) |
 | `UX_OptionMenuStayLoop` | `0x00520BB3` | `E8 5C F0 FF FF` | `E8 <rel32>` | Stay in the Option menu after changing a setting |
 
-All 17 sites are verified against expected bytes before any memory write; a single mismatch skips every patch and IAT hook (the game then runs unmodified). At load the hook also sets the working directory to the exe folder and creates `savedata\` (the engine uses relative paths and never creates it). The `SMSound.dll!mmioOpenA` IAT hook is applied only when the slot holds the real `mmioOpenA` or the DLL is the known 304,640-byte build.
+All 19 sites are verified against expected bytes before any memory write; a single mismatch skips every patch and IAT hook (the game then runs unmodified). At load the hook also sets the working directory to the exe folder and creates `savedata\` (the engine uses relative paths and never creates it). The `SMSound.dll!mmioOpenA` IAT hook is applied only when the slot holds the real `mmioOpenA` or the DLL is the known 304,640-byte build.
 
 Rollback: run `uninstall_patch.bat` (restores `backup_orig_sm\*.sm` and `backup_orig_data\*`, deletes the DLLs, UI dictionary and font).
 

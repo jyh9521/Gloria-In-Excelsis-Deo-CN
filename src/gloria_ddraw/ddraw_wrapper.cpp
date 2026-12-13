@@ -81,30 +81,40 @@ static void ToggleBorderlessFullscreen(HWND hwnd) {
 }
 
 // Exported for version.dll's GetCursorPos hook
+// The engine scrolls the map only when the cursor sits on the outermost game pixel row/column
+// (x <= 0, x >= 639, y <= 0, y >= 479; 0x004BB049). In a window, or maximized above the taskbar,
+// the cursor usually leaves the client area before that row is sampled, so a cursor just outside
+// the picture (title bar, frame, taskbar, a monitor below) is clamped onto the nearest edge.
+// Further away it reports the last in-game position, so the map does not scroll on its own.
+static const int kEdgeBand = 64;   // client pixels around the picture that still count as its edge
+
 extern "C" __declspec(dllexport) BOOL WINAPI Gloria_MapCursorPos(LPPOINT pt) {
     static POINT s_last = { 320, 240 };
     if (!pt || !g_hwnd) return FALSE;
-    // While the game is in the background (or the cursor is outside its window) report the last
-    // in-game position: a clamped edge position would make the map auto-scroll on its own.
+    // While the game is in the background report the last in-game position
     if (GetForegroundWindow() != g_hwnd) { *pt = s_last; return TRUE; }
     POINT cp = *pt;
     ScreenToClient(g_hwnd, &cp);
-    RECT cr;
-    GetClientRect(g_hwnd, &cr);
-    if (!PtInRect(&cr, cp)) { *pt = s_last; return TRUE; }
     RECT dst = g_dstRect;
     int dw = dst.right - dst.left;
     int dh = dst.bottom - dst.top;
     if (dw <= 0 || dh <= 0) return FALSE;
+    RECT cr;
+    GetClientRect(g_hwnd, &cr);
+    bool inClient = PtInRect(&cr, cp) != FALSE;
+    if (!inClient) {
+        RECT band = { cr.left - kEdgeBand, cr.top - kEdgeBand, cr.right + kEdgeBand, cr.bottom + kEdgeBand };
+        if (!PtInRect(&band, cp)) { *pt = s_last; return TRUE; }
+    }
     int gx = ((cp.x - dst.left) * g_gameW) / dw;
     int gy = ((cp.y - dst.top)  * g_gameH) / dh;
-    if (gx < 0) gx = 0;
+    if (cp.x < dst.left) gx = 0;
+    if (cp.y < dst.top)  gy = 0;
     if (gx >= g_gameW) gx = g_gameW - 1;
-    if (gy < 0) gy = 0;
     if (gy >= g_gameH) gy = g_gameH - 1;
     pt->x = gx;
     pt->y = gy;
-    s_last = *pt;
+    if (inClient) s_last = *pt;
     return TRUE;
 }
 
