@@ -24,10 +24,10 @@ def clean_town(name, donor=None, best=True):
     a=load(name); m=town_mask(a)
     smooth=fsr(a,m>0,best)
     if donor is None: return smooth, m
-    ai=np.array(Image.open(A+donor).convert('RGB').resize((640,480),Image.LANCZOS)).astype(float)
+    plate=np.array(Image.open(A+donor).convert('RGB').resize((640,480),Image.LANCZOS)).astype(float)
     # keep the donor's sketch texture but the original's local tone
-    lf_o=cv2.GaussianBlur(smooth.astype(float),(0,0),6); lf_a=cv2.GaussianBlur(ai,(0,0),6)
-    tex=ai-lf_a+lf_o
+    lf_o=cv2.GaussianBlur(smooth.astype(float),(0,0),6); lf_a=cv2.GaussianBlur(plate,(0,0),6)
+    tex=plate-lf_a+lf_o
     # only borrow texture where the original around the text is sketched (not plain clouds)
     g=cv2.cvtColor(a,cv2.COLOR_RGB2GRAY).astype(float); valid=(m==0).astype(float)
     hp=np.abs(g-cv2.GaussianBlur(g,(0,0),2))*valid
@@ -86,6 +86,6 @@ def render_town(clean, title, body, x=240, y_head=108, y_body=143, pitch=25, rig
     return apply_glow(clean,t,fill=(255,255,140),glow=(255,255,225),gain=1.3,radius=1.3,glow_dilate=1,strength=0.65,edge=(150,140,50),edge_alpha=0.55)
 def build_town(name):
     donor,title,body=TOWNS[name]
-    # towns with an AI-cleaned plate borrow its sketch texture under the old text; others use FSR only
+    # towns with a pre-cleaned plate borrow its sketch texture under the old text; others use FSR only
     c,_=clean_town(name,donor or None,best=not donor)
     return render_town(c,title,body,**LAYOUT.get(name,{}))
