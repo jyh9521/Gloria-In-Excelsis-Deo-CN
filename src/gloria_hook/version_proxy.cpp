@@ -203,7 +203,7 @@ static bool DbcsEndsWith(const std::string& s, const char* suffix) {
 }
 
 // Korean particles the engine appends to a name before a fixed sentence tail
-// (0x00516B1F picks 을/를, 0x00516BAC picks 으로/로 from the last syllable's final consonant)
+// (0x0050BD57 picks 을/를, 0x0050BDE4 picks 으로/로 from the last syllable's final consonant)
 static const char* const kKrParticles[] = {
     "\xC0\xB8\xB7\xCE", "\xB7\xCE", "\xC0\xBB", "\xB8\xA6",               // 으로 로 을 를
     "\xC0\xCC", "\xB0\xA1", "\xC0\xBA", "\xB4\xC2", "\xC0\xC7",           // 이 가 은 는 의
@@ -224,17 +224,17 @@ struct ComposeRule {
     const wchar_t* post;
 };
 static const ComposeRule kComposeRules[] = {
-    // 0x00493347: "오늘은 " + 재료 목록 + (으)로 + " 만든 요리예요!" (Remian's cooking)
+    // 0x004844FB: "오늘은 " + 재료 목록 + (으)로 + " 만든 요리예요!" (Remian's cooking)
     { "\xBF\xC0\xB4\xC3\xC0\xBA ", " \xB8\xB8\xB5\xE7 \xBF\xE4\xB8\xAE\xBF\xB9\xBF\xE4!", true, 2, L"今天是用", L"做的料理！" },
     { "\xBF\xC0\xB4\xC3\xC0\xBA ", " \xB8\xB8\xB5\xE7 \xBF\xE4\xB8\xAE\xBF\xB9\xBF\xE4.", true, 2, L"今天是用", L"做的料理。" },
-    // 0x004FBF4E: "무기를 " + 무기 + (으)로 + " 바꿨습니다."
+    // 0x004ED156: "무기를 " + 무기 + (으)로 + " 바꿨습니다."
     { "\xB9\xAB\xB1\xE2\xB8\xA6 ", " \xB9\xD9\xB2\xE5\xBD\xC0\xB4\xCF\xB4\xD9.", false, 2, L"武器换成了", L"" },
-    // 0x00480B72 / 0x0048295D: 품목 + 을/를 + " 구입하겠습니까?" / " 파시겠습니까?"
+    // 0x0047A9BE / 0x0047C7A9: 품목 + 을/를 + " 구입하겠습니까?" / " 파시겠습니까?"
     { "", " \xB1\xB8\xC0\xD4\xC7\xCF\xB0\xDA\xBD\xC0\xB4\xCF\xB1\xEE?", false, 4, L"要购买", L"吗？" },
     { "", " \xC6\xC4\xBD\xC3\xB0\xDA\xBD\xC0\xB4\xCF\xB1\xEE?", false, 4, L"要出售", L"吗？" },
-    // 0x004FB31F: 아이템 + 을/를 + " 사용하였습니다."
+    // 0x004EC527: 아이템 + 을/를 + " 사용하였습니다."
     { "", " \xBB\xE7\xBF\xEB\xC7\xCF\xBF\xB4\xBD\xC0\xB4\xCF\xB4\xD9.", false, 4, L"使用了", L"" },
-    // 0x00510FF6: 금액 + "GP를 얻었습니다"
+    // 0x00502232: 금액 + "GP를 얻었습니다"
     { "", "GP\xB8\xA6 \xBE\xF2\xBE\xFA\xBD\xC0\xB4\xCF\xB4\xD9", false, 0, L"获得了", L"GP" },
 };
 
@@ -455,13 +455,19 @@ static std::wstring TranslateOrDecode(const char* s, int len) {
 }
 
 // ============================================================================
-// Local CD3 BGM Player (replaces MCI CD-Audio at PlayBGM 0x00478A70)
+// Local CD3 BGM Player (replaces MCI CD-Audio at PlayBGM 0x00513214)
 // ============================================================================
 static int g_requestedBgmTrack = 0;   // last track the engine asked for (kept while BGM option is off)
 
+// Option/config record. [0x00541BEC] is an initialized DATA cell holding its address
+// (0x0055B064 in 4.0.3), so read through it instead of hard-coding the BSS address.
+static volatile BYTE* GameConfig() {
+    return *reinterpret_cast<volatile BYTE* const*>(0x00541BEC);
+}
+
 static bool IsBgmOptionEnabled() {
-    // [0x0054ADAF] = Option "배경음악" (1 = on). Original PlayBGM returns early when 0.
-    return *reinterpret_cast<volatile BYTE*>(0x0054ADAF) != 0;
+    // cfg+0x0F = Option "배경음악" (1 = on). Original PlayBGM returns early when 0.
+    return GameConfig()[0x0F] != 0;
 }
 
 static void StopLocalBgm() {
@@ -558,11 +564,11 @@ static __declspec(naked) void Trampoline_MediaResume() {
 // ============================================================================
 static int   g_lastOptionChoice = 0;
 static DWORD g_optRetAddr       = 0;
-static DWORD g_fnShowMenu       = 0x0051EAE0;
+static DWORD g_fnShowMenu       = 0x0050464C;
 
 static __declspec(naked) void Trampoline_OptionMenuChoice() {
-    // Replaces `call 0x0051EAE0` at 0x0051FC22 (1 stack arg already pushed by caller!)
-    // MUST preserve ALL callee-saved registers (EBX, ESI, EDI, EBP) because 0x0051FC14 has no prologue!
+    // Replaces `call 0x0050464C` at 0x0050578E (1 stack arg already pushed by caller!)
+    // MUST preserve ALL callee-saved registers (EBX, ESI, EDI, EBP) because 0x00505780 has no prologue!
     __asm {
         pop g_optRetAddr
         call dword ptr [g_fnShowMenu]
@@ -572,8 +578,8 @@ static __declspec(naked) void Trampoline_OptionMenuChoice() {
 }
 
 static void __stdcall LoopShowOptionMenu() {
-    auto fnShowOpt = reinterpret_cast<void(__cdecl*)()>(0x0051FC14);
-    auto fnSaveOpt = reinterpret_cast<void(__cdecl*)()>(0x0051E87C);
+    auto fnShowOpt = reinterpret_cast<void(__cdecl*)()>(0x00505780);
+    auto fnSaveOpt = reinterpret_cast<void(__cdecl*)()>(0x005043E8);
     do {
         g_lastOptionChoice = 0;
         fnShowOpt();
@@ -594,17 +600,18 @@ static __declspec(naked) void Trampoline_LoopOptionMenu() {
 
 // ============================================================================
 // Fix original engine bug: saving while in-game dumps live runtime game-mode
-// [0x0054ADB1] = 2 into savedata\Option.set. On next launch, LoadOption() at
-// 0x0052043C loads [0x0054ADB1] = 2 right after the two intro logos, jumping
-// straight into the uninitialized in-game loop (0x0048E6EF / 0x0048BFB0 crash)
+// game mode (cfg+0x11) = 2 into savedata\Option.set. On next launch, LoadOption() at
+// 0x00505FA8 loads mode 2 right after the two intro logos, jumping
+// straight into the uninitialized in-game loop (0x0047F8A3 / 0x0047D164 crash)
 // instead of showing the Main Menu!
 // ============================================================================
 static void __stdcall SafeLoadOption() {
-    auto fnLoadOpt = reinterpret_cast<void(__cdecl*)()>(0x0051E970);
+    auto fnLoadOpt = reinterpret_cast<void(__cdecl*)()>(0x005044DC);
     fnLoadOpt();
-    *reinterpret_cast<BYTE*>(0x0054ADB1) = 0; // Restore Title / Main Menu mode
-    *reinterpret_cast<BYTE*>(0x0054ADA3) = 0; // Keep GDI Chinese font enabled
-    *reinterpret_cast<BYTE*>(0x0054ADA6) = 1; // Keep No-CD flag enabled
+    volatile BYTE* cfg = GameConfig();
+    cfg[0x11] = 0; // Restore Title / Main Menu mode
+    cfg[0x03] = 0; // Keep GDI Chinese font enabled
+    cfg[0x06] = 1; // Keep No-CD flag enabled
 }
 
 static __declspec(naked) void Trampoline_SafeLoadOption() {
@@ -618,12 +625,12 @@ static __declspec(naked) void Trampoline_SafeLoadOption() {
 
 // ============================================================================
 // Center-align all TMenu items (Pause, System, Option, Submenu, Camp menus)
-// Hooks `call 0x0051D00C` inside TMenu item renderer 0x0051D524 (at 0x0051D58B)
+// Hooks `call 0x00502B78` inside TMenu item renderer 0x00503090 (at 0x005030F7)
 // ============================================================================
 static int   g_menuCenterX = 0;
 static bool  g_inMenuDraw  = false;
 static DWORD g_menuDrawRet = 0;
-static DWORD g_fnDrawLarge = 0x0051D00C;
+static DWORD g_fnDrawLarge = 0x00502B78;
 
 static void __stdcall SetupMenuCenterFromEbp(DWORD callerEbp) {
     const BYTE* menu = *reinterpret_cast<const BYTE* const*>(callerEbp - 0x0C);
@@ -842,7 +849,7 @@ static PFN_GloriaUnmapCursorPos g_unmapCursorPos = nullptr;
 
 // ----------------------------------------------------------------------------
 // Keyboard mode: the engine draws its own pointer sprite at the cursor position
-// (system cursor is hidden by ShowCursor(FALSE) at 0x0047A38F). While the player
+// (system cursor is hidden by ShowCursor(FALSE) at 0x00514BAF). While the player
 // uses the keyboard that sprite is skipped; any real mouse movement or click
 // brings it back.
 // ----------------------------------------------------------------------------
@@ -861,12 +868,13 @@ static void EnterKeyboardMode() {
 // Called with the sprite position the engine passes to its blitters (map coordinates)
 static BOOL __stdcall ShouldHideCursorSprite(int x, int y) {
     if (!g_kbMode) return FALSE;
-    int sx = x - *reinterpret_cast<volatile int*>(0x00541568);   // camera X
-    int sy = y - *reinterpret_cast<volatile int*>(0x0054156C);   // camera Y
+    // Camera X/Y; 0x00541C50 / 0x00541BC8 are DATA cells pointing at them
+    int sx = x - **reinterpret_cast<volatile int* const*>(0x00541C50);
+    int sy = y - **reinterpret_cast<volatile int* const*>(0x00541BC8);
     return (sx == g_lastGamePt.x && sy == g_lastGamePt.y) ? TRUE : FALSE;
 }
 
-// 0x0051656C DrawSprite(x=eax, y=edx, sprite=ecx): register args, plain ret
+// 0x0050B7A4 DrawSprite(x=eax, y=edx, sprite=ecx): register args, plain ret
 static __declspec(naked) void Trampoline_DrawSprite() {
     __asm {
         pushad
@@ -879,14 +887,14 @@ static __declspec(naked) void Trampoline_DrawSprite() {
         push ebp
         mov ebp, esp
         add esp, -0x18
-        push 0x00516572
+        push 0x0050B7AA
         ret
     skip_sprite:
         ret
     }
 }
 
-// 0x00516120 DrawSpriteEx(x=eax, y=edx, ecx, 2 stack args): ret 8
+// 0x0050B358 DrawSpriteEx(x=eax, y=edx, ecx, 2 stack args): ret 8
 static __declspec(naked) void Trampoline_DrawSpriteEx() {
     __asm {
         pushad
@@ -899,7 +907,7 @@ static __declspec(naked) void Trampoline_DrawSpriteEx() {
         push ebp
         mov ebp, esp
         add esp, -0x1C
-        push 0x00516126
+        push 0x0050B35E
         ret
     skip_sprite_ex:
         ret 8
@@ -1077,103 +1085,103 @@ struct BytePatch {
 };
 
 static bool ApplyVerifiedPatches() {
-    static const BYTE exp_mciopen[] = { 0x75, 0x17 };             // 0x004663CF: TMediaPlayer.CheckIfOpen
+    static const BYTE exp_mciopen[] = { 0x75, 0x17 };             // 0x00452107: TMediaPlayer.CheckIfOpen
     static const BYTE rep_mciopen[] = { 0xEB, 0x17 };
 
-    static const BYTE exp_findcd[]  = { 0x55, 0x8B, 0xEC };       // 0x004788EC: FindCDDrive
+    static const BYTE exp_findcd[]  = { 0x55, 0x8B, 0xEC };       // 0x00513124: FindCDDrive
     static const BYTE rep_findcd[]  = { 0x33, 0xC0, 0xC3 };
 
-    static const BYTE exp_playbgm[] = { 0x53, 0x56, 0x83, 0xC4, 0xE8 }; // 0x00478A70: PlayBGM
+    static const BYTE exp_playbgm[] = { 0x55, 0x8B, 0xEC, 0x83, 0xC4 }; // 0x00513214: PlayBGM
     BYTE rep_playbgm[5] = { 0xE9, 0, 0, 0, 0 };
-    DWORD relBgm = reinterpret_cast<DWORD>(&Trampoline_PlayBGM) - (0x00478A70 + 5);
+    DWORD relBgm = reinterpret_cast<DWORD>(&Trampoline_PlayBGM) - (0x00513214 + 5);
     memcpy(rep_playbgm + 1, &relBgm, 4);
 
-    static const BYTE exp_mpause[]  = { 0x53, 0x8B, 0xD8, 0x80, 0xBB }; // 0x00466A78: TMediaPlayer.Pause
+    static const BYTE exp_mpause[]  = { 0x53, 0x8B, 0xD8, 0x80, 0xBB }; // 0x004527B0: TMediaPlayer.Pause
     BYTE rep_mpause[5] = { 0xE9, 0, 0, 0, 0 };
-    DWORD relPause = reinterpret_cast<DWORD>(&Trampoline_MediaPause) - (0x00466A78 + 5);
+    DWORD relPause = reinterpret_cast<DWORD>(&Trampoline_MediaPause) - (0x004527B0 + 5);
     memcpy(rep_mpause + 1, &relPause, 4);
 
-    static const BYTE exp_mresume[] = { 0x53, 0x56, 0x51, 0x8B, 0xD8 }; // 0x00466B58: TMediaPlayer.Resume
+    static const BYTE exp_mresume[] = { 0x53, 0x56, 0x51, 0x8B, 0xD8 }; // 0x00452890: TMediaPlayer.Resume
     BYTE rep_mresume[5] = { 0xE9, 0, 0, 0, 0 };
-    DWORD relResume = reinterpret_cast<DWORD>(&Trampoline_MediaResume) - (0x00466B58 + 5);
+    DWORD relResume = reinterpret_cast<DWORD>(&Trampoline_MediaResume) - (0x00452890 + 5);
     memcpy(rep_mresume + 1, &relResume, 4);
 
-    static const BYTE exp_avi[]     = { 0x55, 0x8B, 0xEC };       // 0x00478CEC: PlayOpeningAVI
+    static const BYTE exp_avi[]     = { 0x55, 0x8B, 0xEC };       // 0x00513528: PlayOpeningAVI
     static const BYTE rep_avi[]     = { 0xC3, 0x90, 0x90 };
 
-    static const BYTE exp_notify[]  = { 0x53, 0x56, 0x8B };       // 0x00478E6C: MediaPlayerNotify
+    static const BYTE exp_notify[]  = { 0x53, 0x56, 0x8B };       // 0x0051368C: MediaPlayerNotify
     static const BYTE rep_notify[]  = { 0xC3, 0x90, 0x90 };
 
-    static const BYTE exp_deact[]   = { 0x75, 0x0C };             // 0x0047C1FE: FormDeactivate
-    static const BYTE rep_deact[]   = { 0xEB, 0x0C };
+    static const BYTE exp_deact[]   = { 0x75, 0x08 };             // 0x00516A52: FormDeactivate
+    static const BYTE rep_deact[]   = { 0xEB, 0x08 };
 
-    static const BYTE exp_altkey[]  = { 0x75, 0x10 };             // 0x0047C225: FormKeyDown VK_MENU
+    static const BYTE exp_altkey[]  = { 0x75, 0x10 };             // 0x00516A6D: FormKeyDown VK_MENU
     static const BYTE rep_altkey[]  = { 0xEB, 0x10 };
 
-    static const BYTE exp_nocd[]    = { 0x72, 0x3F };             // 0x0047E28B: Bypass CD-2 check
-    static const BYTE rep_nocd[]    = { 0xEB, 0x3F };
+    static const BYTE exp_nocd[]    = { 0x72, 0x4B };             // 0x00518AE3: Bypass CD-2 check
+    static const BYTE rep_nocd[]    = { 0xEB, 0x4B };
 
-    static const BYTE exp_cfgfont[] = { 0xC6, 0x43, 0x03, 0x01 }; // 0x0047E2DA: Disable bitmap font
+    static const BYTE exp_cfgfont[] = { 0xC6, 0x43, 0x03, 0x01 }; // 0x00518B3E: Disable bitmap font
     static const BYTE rep_cfgfont[] = { 0xC6, 0x43, 0x03, 0x00 };
 
-    static const BYTE exp_gdi_lg[]  = { 0x74, 0x37 };             // 0x0051D038: Force GDI large
+    static const BYTE exp_gdi_lg[]  = { 0x74, 0x37 };             // 0x00502BA4: Force GDI large
     static const BYTE rep_gdi_lg[]  = { 0xEB, 0x37 };
 
-    static const BYTE exp_gdi_sm[]  = { 0x74, 0x37 };             // 0x0051D1A0: Force GDI small
+    static const BYTE exp_gdi_sm[]  = { 0x74, 0x37 };             // 0x00502D0C: Force GDI small
     static const BYTE rep_gdi_sm[]  = { 0xEB, 0x37 };
 
-    static const BYTE exp_optch[]   = { 0xE8, 0xB9, 0xEE, 0xFF, 0xFF }; // 0x0051FC22: call 0x0051EAE0
+    static const BYTE exp_optch[]   = { 0xE8, 0xB9, 0xEE, 0xFF, 0xFF }; // 0x0050578E: call 0x0050464C
     BYTE rep_optch[5] = { 0xE8, 0, 0, 0, 0 };
-    DWORD relOptCh = reinterpret_cast<DWORD>(&Trampoline_OptionMenuChoice) - (0x0051FC22 + 5);
+    DWORD relOptCh = reinterpret_cast<DWORD>(&Trampoline_OptionMenuChoice) - (0x0050578E + 5);
     memcpy(rep_optch + 1, &relOptCh, 4);
 
-    static const BYTE exp_optloop[] = { 0xE8, 0x5C, 0xF0, 0xFF, 0xFF }; // 0x00520BB3: call 0x0051FC14
+    static const BYTE exp_optloop[] = { 0xE8, 0x42, 0xF0, 0xFF, 0xFF }; // 0x00506739: call 0x00505780
     BYTE rep_optloop[5] = { 0xE8, 0, 0, 0, 0 };
-    DWORD relOptLoop = reinterpret_cast<DWORD>(&Trampoline_LoopOptionMenu) - (0x00520BB3 + 5);
+    DWORD relOptLoop = reinterpret_cast<DWORD>(&Trampoline_LoopOptionMenu) - (0x00506739 + 5);
     memcpy(rep_optloop + 1, &relOptLoop, 4);
 
-    static const BYTE exp_loadopt[] = { 0xE8, 0x2F, 0xE5, 0xFF, 0xFF }; // 0x0052043C: call 0x0051E970 (LoadOption)
+    static const BYTE exp_loadopt[] = { 0xE8, 0x2F, 0xE5, 0xFF, 0xFF }; // 0x00505FA8: call 0x005044DC (LoadOption)
     BYTE rep_loadopt[5] = { 0xE8, 0, 0, 0, 0 };
-    DWORD relLoadOpt = reinterpret_cast<DWORD>(&Trampoline_SafeLoadOption) - (0x0052043C + 5);
+    DWORD relLoadOpt = reinterpret_cast<DWORD>(&Trampoline_SafeLoadOption) - (0x00505FA8 + 5);
     memcpy(rep_loadopt + 1, &relLoadOpt, 4);
 
     // Hide the engine's pointer sprite in keyboard mode (sprite blitters' prologues)
-    static const BYTE exp_sprite[]   = { 0x55, 0x8B, 0xEC, 0x83, 0xC4, 0xE8 }; // 0x0051656C
+    static const BYTE exp_sprite[]   = { 0x55, 0x8B, 0xEC, 0x83, 0xC4, 0xE8 }; // 0x0050B7A4
     BYTE rep_sprite[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
-    DWORD relSprite = reinterpret_cast<DWORD>(&Trampoline_DrawSprite) - (0x0051656C + 5);
+    DWORD relSprite = reinterpret_cast<DWORD>(&Trampoline_DrawSprite) - (0x0050B7A4 + 5);
     memcpy(rep_sprite + 1, &relSprite, 4);
 
-    static const BYTE exp_spriteex[] = { 0x55, 0x8B, 0xEC, 0x83, 0xC4, 0xE4 }; // 0x00516120
+    static const BYTE exp_spriteex[] = { 0x55, 0x8B, 0xEC, 0x83, 0xC4, 0xE4 }; // 0x0050B358
     BYTE rep_spriteex[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
-    DWORD relSpriteEx = reinterpret_cast<DWORD>(&Trampoline_DrawSpriteEx) - (0x00516120 + 5);
+    DWORD relSpriteEx = reinterpret_cast<DWORD>(&Trampoline_DrawSpriteEx) - (0x0050B358 + 5);
     memcpy(rep_spriteex + 1, &relSpriteEx, 4);
 
-    // Center-align all TMenu items (0x0051D58B: call 0x0051D00C)
+    // Center-align all TMenu items (0x005030F7: call 0x00502B78)
     static const BYTE exp_menuc[] = { 0xE8, 0x7C, 0xFA, 0xFF, 0xFF };
     BYTE rep_menuc[5] = { 0xE8, 0, 0, 0, 0 };
-    DWORD relMenuC = reinterpret_cast<DWORD>(&Trampoline_MenuDrawCentered) - (0x0051D58B + 5);
+    DWORD relMenuC = reinterpret_cast<DWORD>(&Trampoline_MenuDrawCentered) - (0x005030F7 + 5);
     memcpy(rep_menuc + 1, &relMenuC, 4);
 
     const BytePatch patches[] = {
-        { "Compat_SkipMciCheckOpen", 0x004663CF, sizeof(exp_mciopen), exp_mciopen, rep_mciopen },
-        { "NoCD_BgmOptionPause",     0x00466A78, sizeof(exp_mpause),  exp_mpause,  rep_mpause  },
-        { "NoCD_BgmOptionResume",    0x00466B58, sizeof(exp_mresume), exp_mresume, rep_mresume },
-        { "NoCD_DisableDriveScan",   0x004788EC, sizeof(exp_findcd),  exp_findcd,  rep_findcd  },
-        { "NoCD_HookLocalPlayBGM",   0x00478A70, sizeof(exp_playbgm), exp_playbgm, rep_playbgm },
-        { "Compat_SkipIndeoAVI",     0x00478CEC, sizeof(exp_avi),     exp_avi,     rep_avi     },
-        { "NoCD_SkipMciNotify",      0x00478E6C, sizeof(exp_notify),  exp_notify,  rep_notify  },
-        { "Compat_NoDeactTerminate", 0x0047C1FE, sizeof(exp_deact),   exp_deact,   rep_deact   },
-        { "Compat_NoAltKeyAbort",    0x0047C225, sizeof(exp_altkey),  exp_altkey,  rep_altkey  },
-        { "NoCD_BypassCD2Check",     0x0047E28B, sizeof(exp_nocd),    exp_nocd,    rep_nocd    },
-        { "Font_DisableBitmapCfg",   0x0047E2DA, sizeof(exp_cfgfont), exp_cfgfont, rep_cfgfont },
-        { "Font_ForceGDI_Large",     0x0051D038, sizeof(exp_gdi_lg),  exp_gdi_lg,  rep_gdi_lg  },
-        { "Font_ForceGDI_Small",     0x0051D1A0, sizeof(exp_gdi_sm),  exp_gdi_sm,  rep_gdi_sm  },
-        { "UX_MenuCenterItems",      0x0051D58B, sizeof(exp_menuc),   exp_menuc,   rep_menuc   },
-        { "UX_OptionMenuCapture",    0x0051FC22, sizeof(exp_optch),   exp_optch,   rep_optch   },
-        { "Compat_SafeLoadOption",   0x0052043C, sizeof(exp_loadopt), exp_loadopt, rep_loadopt },
-        { "UX_OptionMenuStayLoop",   0x00520BB3, sizeof(exp_optloop), exp_optloop, rep_optloop },
-        { "UX_HidePointerSprite",    0x0051656C, sizeof(exp_sprite),   exp_sprite,   rep_sprite   },
-        { "UX_HidePointerSpriteEx",  0x00516120, sizeof(exp_spriteex), exp_spriteex, rep_spriteex },
+        { "Compat_SkipMciCheckOpen", 0x00452107, sizeof(exp_mciopen), exp_mciopen, rep_mciopen },
+        { "NoCD_BgmOptionPause",     0x004527B0, sizeof(exp_mpause),  exp_mpause,  rep_mpause  },
+        { "NoCD_BgmOptionResume",    0x00452890, sizeof(exp_mresume), exp_mresume, rep_mresume },
+        { "NoCD_DisableDriveScan",   0x00513124, sizeof(exp_findcd),  exp_findcd,  rep_findcd  },
+        { "NoCD_HookLocalPlayBGM",   0x00513214, sizeof(exp_playbgm), exp_playbgm, rep_playbgm },
+        { "Compat_SkipIndeoAVI",     0x00513528, sizeof(exp_avi),     exp_avi,     rep_avi     },
+        { "NoCD_SkipMciNotify",      0x0051368C, sizeof(exp_notify),  exp_notify,  rep_notify  },
+        { "Compat_NoDeactTerminate", 0x00516A52, sizeof(exp_deact),   exp_deact,   rep_deact   },
+        { "Compat_NoAltKeyAbort",    0x00516A6D, sizeof(exp_altkey),  exp_altkey,  rep_altkey  },
+        { "NoCD_BypassCD2Check",     0x00518AE3, sizeof(exp_nocd),    exp_nocd,    rep_nocd    },
+        { "Font_DisableBitmapCfg",   0x00518B3E, sizeof(exp_cfgfont), exp_cfgfont, rep_cfgfont },
+        { "Font_ForceGDI_Large",     0x00502BA4, sizeof(exp_gdi_lg),  exp_gdi_lg,  rep_gdi_lg  },
+        { "Font_ForceGDI_Small",     0x00502D0C, sizeof(exp_gdi_sm),  exp_gdi_sm,  rep_gdi_sm  },
+        { "UX_MenuCenterItems",      0x005030F7, sizeof(exp_menuc),   exp_menuc,   rep_menuc   },
+        { "UX_OptionMenuCapture",    0x0050578E, sizeof(exp_optch),   exp_optch,   rep_optch   },
+        { "Compat_SafeLoadOption",   0x00505FA8, sizeof(exp_loadopt), exp_loadopt, rep_loadopt },
+        { "UX_OptionMenuStayLoop",   0x00506739, sizeof(exp_optloop), exp_optloop, rep_optloop },
+        { "UX_HidePointerSprite",    0x0050B7A4, sizeof(exp_sprite),   exp_sprite,   rep_sprite   },
+        { "UX_HidePointerSpriteEx",  0x0050B358, sizeof(exp_spriteex), exp_spriteex, rep_spriteex },
     };
 
     for (const auto& p : patches) {
@@ -1246,19 +1254,19 @@ static void InitGloriaHook() {
 
     struct IatSlot { const char* name; DWORD va; void* hook; };
     const IatSlot hooks[] = {
-        { "gdi32!CreateFontIndirectA",   0x0064449C, reinterpret_cast<void*>(&Hook_CreateFontIndirectA)   },
-        { "gdi32!ExtTextOutA",           0x00644474, reinterpret_cast<void*>(&Hook_ExtTextOutA)           },
-        { "gdi32!GetTextExtentPoint32A", 0x0064442C, reinterpret_cast<void*>(&Hook_GetTextExtentPoint32A) },
-        { "gdi32!GetTextExtentPointA",   0x00644428, reinterpret_cast<void*>(&Hook_GetTextExtentPointA)   },
-        { "user32!DrawTextA",            0x006446FC, reinterpret_cast<void*>(&Hook_DrawTextA)             },
+        { "gdi32!CreateFontIndirectA",   0x00644498, reinterpret_cast<void*>(&Hook_CreateFontIndirectA)   },
+        { "gdi32!ExtTextOutA",           0x00644470, reinterpret_cast<void*>(&Hook_ExtTextOutA)           },
+        { "gdi32!GetTextExtentPoint32A", 0x00644428, reinterpret_cast<void*>(&Hook_GetTextExtentPoint32A) },
+        { "gdi32!GetTextExtentPointA",   0x00644424, reinterpret_cast<void*>(&Hook_GetTextExtentPointA)   },
+        { "user32!DrawTextA",            0x006446F8, reinterpret_cast<void*>(&Hook_DrawTextA)             },
         { "user32!MessageBoxA#1",        0x00644224, reinterpret_cast<void*>(&Hook_MessageBoxA)           },
-        { "user32!MessageBoxA#2",        0x006445A4, reinterpret_cast<void*>(&Hook_MessageBoxA)           },
-        { "user32!GetCursorPos",         0x006446A8, reinterpret_cast<void*>(&Hook_GetCursorPos)          },
-        { "user32!SetCursorPos",         0x00644544, reinterpret_cast<void*>(&Hook_SetCursorPos)          },
-        { "user32!PeekMessageA",         0x00644594, reinterpret_cast<void*>(&Hook_PeekMessageA)          },
+        { "user32!MessageBoxA#2",        0x006445A0, reinterpret_cast<void*>(&Hook_MessageBoxA)           },
+        { "user32!GetCursorPos",         0x006446A4, reinterpret_cast<void*>(&Hook_GetCursorPos)          },
+        { "user32!SetCursorPos",         0x00644540, reinterpret_cast<void*>(&Hook_SetCursorPos)          },
+        { "user32!PeekMessageA",         0x00644590, reinterpret_cast<void*>(&Hook_PeekMessageA)          },
         { "kernel32!Sleep",              0x006442A4, reinterpret_cast<void*>(&Hook_Sleep)                 },
-        { "winmm!sndPlaySoundA",         0x00644800, reinterpret_cast<void*>(&Hook_sndPlaySoundA)         },
-        { "winmm!mciSendCommandA",       0x00644804, reinterpret_cast<void*>(&Hook_mciSendCommandA)       },
+        { "winmm!sndPlaySoundA",         0x006447EC, reinterpret_cast<void*>(&Hook_sndPlaySoundA)         },
+        { "winmm!mciSendCommandA",       0x006447F0, reinterpret_cast<void*>(&Hook_mciSendCommandA)       },
     };
     for (const auto& h : hooks) {
         bool ok = PatchIATSlot(h.va, h.hook);

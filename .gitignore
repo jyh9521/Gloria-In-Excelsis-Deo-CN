@@ -18,3 +18,8 @@ dist/
 Thumbs.db
 *.pyc
 __pycache__/
+
+# Local-only upstream v4.0.3 patch and portrait sheets (copyrighted game data)
+patch/
+/FACEBMP*.bmp
+/FACEBMP*.BMP

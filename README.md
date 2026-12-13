@@ -8,7 +8,8 @@
 
 完整输入清单与 SHA-256 校验值记录在 [manifest/inputs.json](manifest/inputs.json)。构建与运行时补丁严格校验原版文件字节，不匹配的版本会安全跳过补丁：
 
-- 主程序：`hergloria.exe`（1,428,992 字节，SHA-256 `13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4f1baf0b4bfaf7f43c8`）
+- 光盘主程序：`hergloria.exe` v4.0.0（1,428,992 字节，SHA-256 `13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4f1baf0b4bfaf7f43c8`）
+- 运行时补丁针对的主程序：`hergloria.exe` v4.0.3（1,430,528 字节，SHA-256 `f53cd71ac0a49e28767a681e74fd6fc983fdf5bc97e44d30721dee3fc19e69ed`），即官方 4.0.1–4.0.2a 补丁 + 民间 4.0.3 修正版，随补丁包安装，替换光盘版 exe
 - 音频库：`SMSound.dll`（304,640 字节，SHA-256 `7872547192ee74ccafdf394cd7e758cda88b6d6e43e224bce5f2f1e1907bc861`）
 - CD3 音轨：原版 CD3 镜像（`.mds`/`.mdf`，含 23 首 CD-Audio 背景音乐）
 
@@ -30,15 +31,18 @@ pwsh -File src\gloria_hook\build.ps1
 # 2. （可选）从原版 CD3 镜像提取 23 首 BGM 到 build\music\
 pwsh -File tools\extract_cd3_bgm.ps1
 
-# 3. 校验原版 exe、合并译文、生成本地化图片与完整补丁包到 build\full_patch\
-pwsh -File tools\build_full_patch.ps1 -GameDir "C:\Program Files (x86)\hergloria"
+# 3. 校验 4.0.3 exe、合并译文、生成本地化图片与完整补丁包到 build\full_patch\
+pwsh -File tools\build_full_patch.ps1
 ```
+
+- 构建需要仓库根目录下的 `patch\`（4.0.3 补丁：`hergloria.exe`、`Gogma.dat`、`data\`、`history.txt`，不入库）。构建时把它覆盖到光盘原版数据上，再翻译、打包，4.0.3 新增与修改的脚本、图片、语音和 exe 会一起装进游戏。
+- 对话头像：光盘里的 `FACEBMP.bmp` / `FACEBMP2.BMP` 是全黑占位图。把完整头像图放在仓库根目录或 `patch\data\`，构建时会打包进去（不入库）。
 
 - 译文以仓库内 `locales/zh-CN/*.tsv` 为准，干净 clone 无需 `work/` 即可构建；本地 `work/translated` 存在时只做增量覆盖，并把合并结果写回 `locales`。
 - 原版脚本与图片从 `Original Game Files\Gloria In Excelsis Deo CD2.mdf` 自动解出到 `work\orig_game\`（也可手动运行 `tools\extract_orig_game.ps1`），不再读取游戏目录里可能已被汉化污染的 `backup_orig_*`。
 - `build\music` 存在时会一并打进 `build\full_patch\music\`（仅供本机安装，请勿分发版权音轨）。
 
-发布：用 `pwsh -File tools\build_full_patch.ps1 -Release` 构建（不打包 CD3 音乐），把 `build\full_patch` 压缩后发布。补丁包含汉化脚本、图片、UI 词典、字体、两个 DLL 和一体化安装器，不含任何原版文件。
+发布：用 `pwsh -File tools\build_full_patch.ps1 -Release` 构建（不打包 CD3 音乐），把 `build\full_patch` 压缩后发布。补丁包含汉化脚本、图片、UI 词典、字体、两个 DLL、一体化安装器，以及 4.0.3 补丁的 exe/数据和头像图（这些来自游戏本身，发布前请自行确认分发许可）。
 
 玩家安装（推荐）：以管理员身份运行 `GloriaSetup.exe`，分别选择 CD1、CD2、CD3（镜像 `.mds`/`.mdf`/`.iso`/`.cue`，或已插入/挂载的光驱盘符），安装器会从光盘安装游戏到 `C:\Program Files (x86)\hergloria`、提取 CD3 背景音乐并打上补丁，同时创建桌面快捷方式。补丁包旁边或 `Original Game Files` 里的镜像、已插入的光盘会自动识别。`GloriaSetup.exe` 由构建脚本用 Windows 自带的 .NET Framework 4.5+ `csc.exe` 编译（不需要 Visual Studio），补丁数据已嵌入 exe，可单独拷到任意位置运行。
 

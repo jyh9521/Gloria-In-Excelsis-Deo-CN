@@ -5,6 +5,9 @@
 - **Game / Platform / Region / Build**: *Her Knights: Gloria in Excelsis Deo* (`그녀의 기사단: Gloria in Excelsis Deo`), Win32 x86, Korean v4.0.0 (2005 re-release, Byulbram Creature).
 - **Input manifest**: [manifest/inputs.json](manifest/inputs.json)
 - **Primary executable**: `hergloria.exe` (1,428,992 bytes, SHA-256 `13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4f1baf0b4bfaf7f43c8`, Borland Delphi 32-bit PE).
+- **Patched build (what the package installs)**: v4.0.3 = official 4.0.1–4.0.2a patches + the community 4.0.3 fix set (`patch\history.txt`: save/restart crash, voice option, game over without knights, bow range, 200+ script flag/branch fixes, restored cut dialogue). `hergloria.exe` is recompiled (1,430,528 bytes, SHA-256 `f53cd71a…69ed`): code moved, BSS globals shifted (+0x102C4 for the config record), IAT slots moved. The build overlays `patch\` (local only, not committed) on the CD files and ships its exe, `Gogma.dat` and data.
+- **Addresses**: the engine findings below were made on v4.0.0 and keep its addresses; the runtime patch table further down lists the v4.0.3 addresses actually patched. The DLL reads the config record through the DATA cell `[0x00541BEC]` and the camera through `[0x00541C50]` / `[0x00541BC8]`, which are the same in both builds.
+- **Dialogue portraits**: the engine blits faces from `data\FACEBMP.bmp` (200×200 cells) / `FACEBMP2.BMP` (120×120, mirrored) to the bottom corner (`0x004B84E7` in v4.0.0), but the CD ships both as all-black placeholders. The package installs the full portrait sheets when they are found in the repo root or `patch\data\`.
 
 ## Resource inventory (initial)
 
@@ -57,29 +60,29 @@
 
 ## Runtime executable patch record (`version.dll` in-memory, verified before write)
 
-Target: `hergloria.exe` (SHA-256 `13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4f1baf0b4bfaf7f43c8`).
+Target: `hergloria.exe` **v4.0.3** (SHA-256 `f53cd71ac0a49e28767a681e74fd6fc983fdf5bc97e44d30721dee3fc19e69ed`), shipped in the package. The CD v4.0.0 exe (`13fb74e2…`) is replaced on install; its addresses are in git history before the 4.0.3 port.
 
 | Patch ID | VA | Expected Bytes | Replacement | Purpose |
 |---|---|---|---|---|
-| `NoCD_BgmOptionPause` | `0x00466A78` | `53 8B D8 80 BB` | `E9 <rel32>` | `TMediaPlayer.Pause` (only called by the BGM on/off option, the in-game system menu and save loading): stop the local BGM. Original raises `EMCIDeviceError` when the CD player is not open, aborting e.g. loading a save made with BGM off |
-| `NoCD_BgmOptionResume` | `0x00466B58` | `53 56 51 8B D8` | `E9 <rel32>` | `TMediaPlayer.Resume`: restart the last requested BGM track if the BGM option is on |
-| `Compat_SkipMciCheckOpen` | `0x004663CF` | `75 17` | `EB 17` | Prevent Delphi `TMediaPlayer` `No MCI device open` exception |
-| `NoCD_DisableDriveScan` | `0x004788EC` | `55 8B EC` | `33 C0 C3` | Return 0 from `FindCDDrive` (true No-CD) |
-| `NoCD_HookLocalPlayBGM` | `0x00478A70` | `53 56 83 C4 E8` | `E9 <rel32>` | Redirect `PlayBGM(track)` to local `music\track%02d` player; honours the BGM option `[0x0054ADAF]` like the original, `track` outside 1..27 = stop |
-| `Compat_SkipIndeoAVI` | `0x00478CEC` | `55 8B EC` | `C3 90 90` | Skip unplayable 1994 Indeo 3.2 `Opening.avi` |
-| `NoCD_SkipMciNotify` | `0x00478E6C` | `53 56 8B` | `C3 90 90` | Disable legacy MCI `MediaPlayerNotify` polling |
-| `Compat_NoDeactTerminate` | `0x0047C1FE` | `75 0C` | `EB 0C` | Never call `Application.Terminate()` on `FormDeactivate` |
-| `Compat_NoAltKeyAbort` | `0x0047C225` | `75 10` | `EB 10` | Ignore `VK_MENU` (`Alt`) abort flag in `FormKeyDown` |
-| `NoCD_BypassCD2Check` | `0x0047E28B` | `72 3F` | `EB 3F` | Bypass CD-2 presence check (`jb` -> `jmp`) |
-| `Font_DisableBitmapCfg` | `0x0047E2DA` | `C6 43 03 01` | `C6 43 03 00` | Set `g_config.useCustomFont = 0` |
-| `Font_ForceGDI_Large` | `0x0051D038` | `74 37` | `EB 37` | Always route large text to GDI `TCanvas.TextOut` |
-| `Font_ForceGDI_Small` | `0x0051D1A0` | `74 37` | `EB 37` | Always route small text to GDI `TCanvas.TextOut` |
-| `UX_HidePointerSpriteEx` | `0x00516120` | `55 8B EC 83 C4 E4` | `E9 <rel32> 90` | Sprite draw (`ret 8` variant): skip the pointer sprite at the cursor position in keyboard mode |
-| `UX_HidePointerSprite` | `0x0051656C` | `55 8B EC 83 C4 E8` | `E9 <rel32> 90` | Sprite draw (`0x0048E6D4` field pointer, `0x0050B178` battle pointer): skip the pointer sprite in keyboard mode |
-| `UX_MenuCenterItems` | `0x0051D58B` | `E8 7C FA FF FF` | `E8 <rel32>` | Wrap TMenu item draw call to center labels |
-| `UX_OptionMenuCapture` | `0x0051FC22` | `E8 B9 EE FF FF` | `E8 <rel32>` | Capture the Option menu choice |
-| `Compat_SafeLoadOption` | `0x0052043C` | `E8 2F E5 FF FF` | `E8 <rel32>` | After `LoadOption`, reset game mode `[0x0054ADB1]` to title (original bug: saving in-game stores mode 2 in `Option.set` and the next launch crashes) |
-| `UX_OptionMenuStayLoop` | `0x00520BB3` | `E8 5C F0 FF FF` | `E8 <rel32>` | Stay in the Option menu after changing a setting |
+| `NoCD_BgmOptionPause` | `0x004527B0` | `53 8B D8 80 BB` | `E9 <rel32>` | `TMediaPlayer.Pause` (only called by the BGM on/off option, the in-game system menu and save loading): stop the local BGM. Original raises `EMCIDeviceError` when the CD player is not open, aborting e.g. loading a save made with BGM off |
+| `NoCD_BgmOptionResume` | `0x00452890` | `53 56 51 8B D8` | `E9 <rel32>` | `TMediaPlayer.Resume`: restart the last requested BGM track if the BGM option is on |
+| `Compat_SkipMciCheckOpen` | `0x00452107` | `75 17` | `EB 17` | Prevent Delphi `TMediaPlayer` `No MCI device open` exception |
+| `NoCD_DisableDriveScan` | `0x00513124` | `55 8B EC` | `33 C0 C3` | Return 0 from `FindCDDrive` (true No-CD) |
+| `NoCD_HookLocalPlayBGM` | `0x00513214` | `55 8B EC 83 C4` | `E9 <rel32>` | Redirect `PlayBGM(track)` to local `music\track%02d` player; honours the BGM option (config +0x0F) like the original, `track` outside 1..27 = stop |
+| `Compat_SkipIndeoAVI` | `0x00513528` | `55 8B EC` | `C3 90 90` | Skip unplayable 1994 Indeo 3.2 `Opening.avi` |
+| `NoCD_SkipMciNotify` | `0x0051368C` | `53 56 8B` | `C3 90 90` | Disable legacy MCI `MediaPlayerNotify` polling |
+| `Compat_NoDeactTerminate` | `0x00516A52` | `75 08` | `EB 08` | `FormDeactivate` in mode 0: skip the state change (4.0.0 called `Application.Terminate()` here) |
+| `Compat_NoAltKeyAbort` | `0x00516A6D` | `75 10` | `EB 10` | Ignore `VK_MENU` (`Alt`) abort flag in `FormKeyDown` |
+| `NoCD_BypassCD2Check` | `0x00518AE3` | `72 4B` | `EB 4B` | Bypass CD-2 presence check (`jb` -> `jmp`) |
+| `Font_DisableBitmapCfg` | `0x00518B3E` | `C6 43 03 01` | `C6 43 03 00` | Set `g_config.useCustomFont = 0` |
+| `Font_ForceGDI_Large` | `0x00502BA4` | `74 37` | `EB 37` | Always route large text to GDI `TCanvas.TextOut` |
+| `Font_ForceGDI_Small` | `0x00502D0C` | `74 37` | `EB 37` | Always route small text to GDI `TCanvas.TextOut` |
+| `UX_HidePointerSpriteEx` | `0x0050B358` | `55 8B EC 83 C4 E4` | `E9 <rel32> 90` | Sprite draw (`ret 8` variant): skip the pointer sprite at the cursor position in keyboard mode |
+| `UX_HidePointerSprite` | `0x0050B7A4` | `55 8B EC 83 C4 E8` | `E9 <rel32> 90` | Sprite draw (`0x0047F888` field pointer, `0x004FC494` battle pointer): skip the pointer sprite in keyboard mode |
+| `UX_MenuCenterItems` | `0x005030F7` | `E8 7C FA FF FF` | `E8 <rel32>` | Wrap TMenu item draw call to center labels |
+| `UX_OptionMenuCapture` | `0x0050578E` | `E8 B9 EE FF FF` | `E8 <rel32>` | Capture the Option menu choice |
+| `Compat_SafeLoadOption` | `0x00505FA8` | `E8 2F E5 FF FF` | `E8 <rel32>` | After `LoadOption`, reset game mode (config +0x11) to title (original bug: saving in-game stores mode 2 in `Option.set` and the next launch crashes) |
+| `UX_OptionMenuStayLoop` | `0x00506739` | `E8 42 F0 FF FF` | `E8 <rel32>` | Stay in the Option menu after changing a setting |
 
 All 19 sites are verified against expected bytes before any memory write; a single mismatch skips every patch and IAT hook (the game then runs unmodified). At load the hook also sets the working directory to the exe folder and creates `savedata\` (the engine uses relative paths and never creates it). The `SMSound.dll!mmioOpenA` IAT hook is applied only when the slot holds the real `mmioOpenA` or the DLL is the known 304,640-byte build.
 

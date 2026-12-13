@@ -31,19 +31,23 @@ $cd2Image = Join-Path $repoRoot "Original Game Files\Gloria In Excelsis Deo CD2.
 if (-not (Test-Path (Join-Path $origGameDir "data")) -and (Test-Path $cd2Image)) {
     & (Join-Path $repoRoot "tools\extract_orig_game.ps1") -CdImage $cd2Image -OutDir $origGameDir
 }
-# No installed game needed: fall back to the exe extracted from the CD2 image
-if (-not (Test-Path (Join-Path $GameDir "hergloria.exe")) -and (Test-Path (Join-Path $origGameDir "hergloria.exe"))) {
-    Write-Host "[OK] hergloria.exe not found in '$GameDir', using $origGameDir"
-    $GameDir = $origGameDir
+# The game ships as v4.0.0 on CD, but the runtime patch targets v4.0.3 (official 4.0.1-4.0.2a fixes plus
+# the community 4.0.3 script/engine fixes, see patch\history.txt). Put that patch in <repo>\patch
+# (hergloria.exe, Gogma.dat, data\*): it is overlaid on the CD files and shipped with the package.
+$upstreamDir = Join-Path $repoRoot "patch"
+if (-not (Test-Path (Join-Path $upstreamDir "hergloria.exe"))) {
+    throw "patch\hergloria.exe (v4.0.3) not found. Copy the 4.0.3 patch (hergloria.exe, Gogma.dat, data\) into '$upstreamDir'."
 }
-$exePath = Join-Path $GameDir "hergloria.exe"
-if (-not (Test-Path $exePath)) { throw "hergloria.exe not found in '$GameDir'. Pass -GameDir <your game folder>." }
+if (-not (Test-Path (Join-Path $origGameDir "data"))) {
+    throw "work\orig_game not found. Put the CD2 image in 'Original Game Files' or run tools\extract_orig_game.ps1."
+}
+$exePath = Join-Path $upstreamDir "hergloria.exe"
 if (-not $SkipHashCheck) {
     $manifest = Get-Content (Join-Path $repoRoot "manifest\inputs.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-    $expected = ($manifest.inputs | Where-Object { $_.role -eq "installed_exe" }).sha256
+    $expected = ($manifest.inputs | Where-Object { $_.role -eq "patched_exe" }).sha256
     $actual = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expected) {
-        throw "hergloria.exe SHA-256 mismatch (got $actual, expected $expected). The runtime patch only supports the Korean v4.0.0 build; use -SkipHashCheck to build anyway."
+        throw "patch\hergloria.exe SHA-256 mismatch (got $actual, expected $expected). The runtime patch only supports the Korean v4.0.3 build; use -SkipHashCheck to build anyway."
     }
 }
 foreach ($dll in @("build\gloria_hook\version.dll", "build\gloria_ddraw\ddraw.dll")) {
@@ -51,14 +55,17 @@ foreach ($dll in @("build\gloria_hook\version.dll", "build\gloria_ddraw\ddraw.dl
         throw "$dll not found. Run src\gloria_hook\build.ps1 and src\gloria_ddraw\build.ps1 first."
     }
 }
-if (Test-Path (Join-Path $origGameDir "data")) {
-    $origDataDir = Join-Path $origGameDir "data"
-    Write-Host "[OK] Using pristine originals from $origDataDir"
-} else {
-    $origDataDir = if (Test-Path (Join-Path $GameDir "backup_orig_sm")) { Join-Path $GameDir "backup_orig_sm" } else { Join-Path $GameDir "data" }
-    Write-Warning "work\orig_game not found (put the CD2 image in 'Original Game Files' or run tools\extract_orig_game.ps1). Falling back to $origDataDir; make sure it holds UNPATCHED files."
-}
-
+# Base = CD v4.0.0 data overlaid with the 4.0.3 patch; everything below translates/ships from it.
+# $pristineDataDir (pure CD data) only decides which shipped files are new to an original install.
+$pristineDataDir = Join-Path $origGameDir "data"
+$GameDir = Join-Path $repoRoot "work\base_403"
+$origDataDir = Join-Path $GameDir "data"
+if (Test-Path $GameDir) { Remove-Item $GameDir -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $origDataDir | Out-Null
+Copy-Item (Join-Path $pristineDataDir "*.sm") $origDataDir -Force
+Copy-Item (Join-Path $upstreamDir "data\*") $origDataDir -Force
+$upstreamData = @(Get-ChildItem (Join-Path $upstreamDir "data") -File | ForEach-Object { $_.Name })
+Write-Host "[OK] Base data: CD v4.0.0 + $($upstreamData.Count) files from patch\ (v4.0.3)"
 
 $hasWork = (Test-Path $chunkDir) -and (Test-Path $transDir)
 if (-not $hasWork) {
@@ -512,7 +519,7 @@ function Apply-ScriptFixes([string]$fileName, [string]$text) {
     $key = $fileName.ToLowerInvariant()
     if ($scriptFixes.ContainsKey($key)) {
         foreach ($fx in $scriptFixes[$key]) {
-            if (-not $text.Contains($fx.Find)) { throw "Script fix target not found in ${fileName}: $($fx.Find)" }
+            if (-not $text.Contains($fx.Find)) { Write-Host "[SKIP] Script fix already absent in ${fileName} (fixed upstream?): $($fx.Find)"; continue }
             $text = $text.Replace($fx.Find, $fx.Replace)
         }
     }
@@ -745,7 +752,23 @@ Write-Host "[OK] Rebuilt $plainRebuilt plain-text Credits/Bonus .sm files and $s
 # ============================================================================
 # 3. Localized images, DLLs, font, optional BGM, WAV fix script, install/uninstall scripts
 # ============================================================================
-& (Join-Path $repoRoot "tools\build_images.ps1") -GameDir $GameDir -OrigDataDir $origDataDir
+& (Join-Path $repoRoot "tools\build_images.ps1") -GameDir $GameDir -OrigDataDir $pristineDataDir
+
+# Ship every 4.0.3 file the steps above did not already produce (scripts without Korean text,
+# STATUS.JPG, gate.jpg, sounds), plus the v4.0.3 exe and Gogma.dat for the game folder.
+foreach ($n in $upstreamData) {
+    if (-not (Test-Path (Join-Path $outData $n))) { Copy-Item (Join-Path $origDataDir $n) (Join-Path $outData $n) -Force }
+}
+Copy-Item (Join-Path $upstreamDir "hergloria.exe") (Join-Path $outDir "hergloria.exe") -Force
+if (Test-Path (Join-Path $upstreamDir "Gogma.dat")) { Copy-Item (Join-Path $upstreamDir "Gogma.dat") (Join-Path $outDir "Gogma.dat") -Force }
+
+# Dialogue portraits: the CD ships FACEBMP.bmp / FACEBMP2.BMP as all-black placeholders, so the engine
+# blits nothing next to the dialogue box. Use the full portrait sheets when present (repo root or patch\data).
+foreach ($face in @("FACEBMP.bmp", "FACEBMP2.BMP")) {
+    $src = @((Join-Path $upstreamDir "data\$face"), (Join-Path $repoRoot $face)) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($src) { Copy-Item $src (Join-Path $outData $face) -Force; Write-Host "[OK] Portrait sheet $face" }
+    else { Write-Warning "$face not found (repo root or patch\data): dialogue portraits stay blank." }
+}
 
 Copy-Item (Join-Path $repoRoot "build\gloria_hook\version.dll") (Join-Path $outDir "version.dll") -Force
 Copy-Item (Join-Path $repoRoot "build\gloria_ddraw\ddraw.dll")  (Join-Path $outDir "ddraw.dll")   -Force
@@ -769,10 +792,8 @@ if (-not $Release -and (Test-Path (Join-Path $musicSrc "track02.wav"))) {
 }
 
 # Files the patch adds that the original game does not have: never back them up, delete them on uninstall.
-$patchOnly = @("ui_zh_cn.tsv", "gloria_font.ttf", "gloria_font_OFL.txt")
-if (Test-Path (Join-Path $origGameDir "data")) {
-    $patchOnly = @(Get-ChildItem $outData -File | Where-Object { -not (Test-Path (Join-Path $origDataDir $_.Name)) } | ForEach-Object { $_.Name })
-}
+# ASCII names only: cmd.exe reads the list; a stray non-ASCII sound file is just left behind on uninstall.
+$patchOnly = @(Get-ChildItem $outData -File | Where-Object { -not (Test-Path (Join-Path $pristineDataDir $_.Name)) -and $_.Name -match '^[\x20-\x7E]+$' } | ForEach-Object { $_.Name })
 [System.IO.File]::WriteAllText((Join-Path $outDir "patch_new_files.txt"), (($patchOnly | Sort-Object) -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
 
 # One-click installer (CD1+CD2+CD3 -> game + BGM + patch). Built with the csc.exe that ships with
@@ -788,7 +809,8 @@ if ($csc) {
     $zip = [System.IO.Compression.ZipFile]::Open($patchZip, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
         $entries = @(Get-ChildItem $outData -File | ForEach-Object { @($_.FullName, "data/$($_.Name)") }) +
-            @("version.dll", "ddraw.dll", "patch_new_files.txt" | ForEach-Object { @((Join-Path $outDir $_), $_) })
+            @("version.dll", "ddraw.dll", "hergloria.exe", "Gogma.dat", "patch_new_files.txt" | Where-Object { Test-Path (Join-Path $outDir $_) } |
+                ForEach-Object { @((Join-Path $outDir $_), $_) })
         for ($i = 0; $i -lt $entries.Count; $i += 2) {
             [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entries[$i], $entries[$i + 1], [System.IO.Compression.CompressionLevel]::Optimal)
         }
@@ -810,8 +832,9 @@ function Write-Bat([string]$path, [string]$text) {
     [System.IO.File]::WriteAllText($path, $text, [System.Text.Encoding]::ASCII)
 }
 
-$exeSha = (Get-Content (Join-Path $repoRoot "manifest\inputs.json") -Raw -Encoding UTF8 | ConvertFrom-Json).inputs |
-    Where-Object { $_.role -eq "installed_exe" } | Select-Object -ExpandProperty sha256
+$manifestInputs = (Get-Content (Join-Path $repoRoot "manifest\inputs.json") -Raw -Encoding UTF8 | ConvertFrom-Json).inputs
+$exeSha    = $manifestInputs | Where-Object { $_.role -eq "installed_exe" } | Select-Object -ExpandProperty sha256
+$exeSha403 = $manifestInputs | Where-Object { $_.role -eq "patched_exe" } | Select-Object -ExpandProperty sha256
 
 $batFindTarget = @'
 @echo off
@@ -847,9 +870,12 @@ $installBat = $batFindTarget + @'
 set "EXEHASH="
 for /f "skip=1 delims=" %%H in ('certutil -hashfile "%TARGET%\hergloria.exe" SHA256 2^>nul') do if not defined EXEHASH set "EXEHASH=%%H"
 if defined EXEHASH set "EXEHASH=%EXEHASH: =%"
-if /i not "%EXEHASH%"=="@@EXE_SHA@@" (
-    echo [WARNING] hergloria.exe is not the supported Korean v4.0.0 build.
-    echo           The No-CD / Chinese runtime patch will stay disabled on this executable.
+set "KNOWNEXE="
+if /i "%EXEHASH%"=="@@EXE_SHA@@" set "KNOWNEXE=1"
+if /i "%EXEHASH%"=="@@EXE_SHA_403@@" set "KNOWNEXE=1"
+if not defined KNOWNEXE (
+    echo [WARNING] hergloria.exe is neither the Korean v4.0.0 nor the v4.0.3 build.
+    echo           It will be replaced by the bundled v4.0.3 executable ^(the original is backed up^).
     choice /c YN /m "Install anyway"
     if errorlevel 2 exit /b 1
 )
@@ -870,7 +896,14 @@ for %%F in ("%~dp0data\*") do (
     )
 )
 
-echo [2/4] Installing No-CD + Windows 10/11 DirectDraw + Chinese hook DLLs...
+echo [2/4] Installing v4.0.3 executable + No-CD / DirectDraw / Chinese hook DLLs...
+if not exist "%TARGET%\backup_orig_root" (
+    mkdir "%TARGET%\backup_orig_root"
+    copy /y "%TARGET%\hergloria.exe" "%TARGET%\backup_orig_root\" >nul
+    if exist "%TARGET%\Gogma.dat" copy /y "%TARGET%\Gogma.dat" "%TARGET%\backup_orig_root\" >nul
+)
+copy /y "%~dp0hergloria.exe" "%TARGET%\hergloria.exe" >nul || goto :copyfail
+if exist "%~dp0Gogma.dat" copy /y "%~dp0Gogma.dat" "%TARGET%\Gogma.dat" >nul || goto :copyfail
 del /f /q "%TARGET%\ddraw.ini" 2>nul
 copy /y "%~dp0version.dll" "%TARGET%\version.dll" >nul || goto :copyfail
 copy /y "%~dp0ddraw.dll"   "%TARGET%\ddraw.dll"   >nul || goto :copyfail
@@ -902,7 +935,7 @@ echo [ERROR] Copy failed. Close the game and run this file as administrator.
 pause
 exit /b 1
 '@
-$installBat = $installBat.Replace("@@EXE_SHA@@", $exeSha)
+$installBat = $installBat.Replace("@@EXE_SHA_403@@", $exeSha403).Replace("@@EXE_SHA@@", $exeSha)
 
 # Players extract BGM from their own CD3 image (.mds + .mdf) into music\ next to the installer.
 $bgmBat = @'
@@ -930,6 +963,10 @@ Write-Bat (Join-Path $outDir "install_patch.bat") $installBat
 
 $uninstallBat = $batFindTarget + @'
 
+if exist "%TARGET%\backup_orig_root" (
+    xcopy /y /q "%TARGET%\backup_orig_root\*" "%TARGET%\" >nul
+    rmdir /s /q "%TARGET%\backup_orig_root"
+)
 if exist "%TARGET%\backup_orig_sm\*.sm" (
     xcopy /y /q "%TARGET%\backup_orig_sm\*.sm" "%TARGET%\data\" >nul
     rmdir /s /q "%TARGET%\backup_orig_sm"

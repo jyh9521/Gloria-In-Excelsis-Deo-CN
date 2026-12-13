@@ -721,7 +721,7 @@ namespace GloriaSetup
             if (prevPage >= 0 && t < 1) PaintPage(g, prevPage, -48 * t, Math.Max(0, 1 - t * 1.6f));
             PaintPage(g, page, 48 * (1 - t), Math.Min(1, t * 1.3f));
             foreach (Widget w in chrome) w.Paint(g, 1);
-            G.Text(g, "v4.0.0 韩文原版  ·  简体中文汉化  ·  免 CD  ·  Windows 10/11", T.F(12), T.A(T.OnSurfaceVariant, 0.7), new RectangleF(32, H - 40, 440, 24));
+            G.Text(g, "v4.0.3 韩文版  ·  简体中文汉化  ·  免 CD  ·  Windows 10/11", T.F(12), T.A(T.OnSurfaceVariant, 0.7), new RectangleF(32, H - 40, 440, 24));
             if (overlay != null) PaintOverlay(g, overlay);
         }
 

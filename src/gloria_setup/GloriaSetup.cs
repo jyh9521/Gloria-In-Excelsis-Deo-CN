@@ -1,8 +1,8 @@
-// GloriaSetup: one-click installer for 그녀의 기사단 Gloria in Excelsis Deo (Korean v4.0.0)
+// GloriaSetup: one-click installer for 그녀의 기사단 Gloria in Excelsis Deo (Korean v4.0.0 CD -> v4.0.3)
 // - CD2 (Setup_CD2.exe, InstallFactory archive): hergloria.exe, SMSound.dll, linker2.exe, data\*
 // - CD1 (Setup_Gloria.exe): voice / sound effect WAVs, opening AVI
 // - CD3: 23 Red Book audio tracks -> music\trackNN.wav (played by version.dll)
-// then installs the Chinese patch embedded in this exe as patch.zip (data\, version.dll, ddraw.dll).
+// then installs the Chinese patch embedded in this exe as patch.zip (v4.0.3 exe + data\, version.dll, ddraw.dll).
 // Sources can be disc images (.mds/.mdf, .iso, .cue+.bin) or mounted / physical drives.
 // Written for C# 5 so the csc.exe that ships with .NET Framework 4.x can build it (no Visual Studio).
 using System;
@@ -437,7 +437,7 @@ namespace GloriaSetup
                 string exe = Path.Combine(target, "hergloria.exe");
                 string sha = Sha256(exe);
                 if (sha != ExpectedExeSha256 &&
-                    !Confirm("光盘里的 hergloria.exe 不是本补丁支持的韩文 v4.0.0 版本，汉化与免 CD 补丁将不会生效。\n仍然继续吗？"))
+                    !Confirm("光盘里的 hergloria.exe 不是韩文 v4.0.0 版本，随后安装的 v4.0.3 程序可能与光盘上的其他文件不匹配。\n仍然继续吗？"))
                     throw new OperationCanceledException();
 
                 if (tracks != null)
@@ -476,7 +476,7 @@ namespace GloriaSetup
             {
                 if (!Confirm("目标文件夹里已有游戏文件。\n将删除旧的程序、data、music 和补丁文件后重新安装（savedata 存档会保留）。\n继续吗？"))
                     throw new OperationCanceledException();
-                foreach (string d in new[] { "data", "music", "backup_orig_sm", "backup_orig_data" })
+                foreach (string d in new[] { "data", "music", "backup_orig_sm", "backup_orig_data", "backup_orig_root" })
                 {
                     string p = Path.Combine(target, d);
                     if (Directory.Exists(p)) { ClearReadOnly(p); Directory.Delete(p, true); }
@@ -578,7 +578,7 @@ namespace GloriaSetup
             }
         }
 
-        // The patch is embedded in this exe as patch.zip (data/*, version.dll, ddraw.dll, patch_new_files.txt).
+        // The patch is embedded in this exe as patch.zip (data/*, version.dll, ddraw.dll, hergloria.exe + Gogma.dat v4.0.3, patch_new_files.txt).
         void ApplyPatch(string target)
         {
             Stream res = Assembly.GetExecutingAssembly().GetManifestResourceStream("patch.zip");
@@ -613,6 +613,15 @@ namespace GloriaSetup
                         dataCount++;
                     }
                     else if (name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) dest = Path.Combine(target, name);
+                    else if (full == "hergloria.exe" || full == "Gogma.dat")
+                    {
+                        // v4.0.3 executable + data replace the CD v4.0.0 ones; keep the originals for uninstall
+                        dest = Path.Combine(target, name);
+                        string bRoot = Path.Combine(target, "backup_orig_root");
+                        Directory.CreateDirectory(bRoot);
+                        string bak = Path.Combine(bRoot, name);
+                        if (File.Exists(dest) && !File.Exists(bak)) File.Copy(dest, bak);
+                    }
                     else continue;
                     if (File.Exists(dest)) File.SetAttributes(dest, FileAttributes.Normal);
                     using (Stream src = e.Open())

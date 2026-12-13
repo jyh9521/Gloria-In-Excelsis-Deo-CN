@@ -82,7 +82,7 @@ static void ToggleBorderlessFullscreen(HWND hwnd) {
 
 // Exported for version.dll's GetCursorPos hook
 // The engine scrolls the map only when the cursor sits on the outermost game pixel row/column
-// (x <= 0, x >= 639, y <= 0, y >= 479; 0x004BB049). In a window, or maximized above the taskbar,
+// (x <= 0, x >= 639, y <= 0, y >= 479; 0x004AC23D). In a window, or maximized above the taskbar,
 // the cursor usually leaves the client area before that row is sampled, so a cursor just outside
 // the picture (title bar, frame, taskbar, a monitor below) is clamped onto the nearest edge.
 // Further away it reports the last in-game position, so the map does not scroll on its own.
