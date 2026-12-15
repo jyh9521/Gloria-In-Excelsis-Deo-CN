@@ -7,7 +7,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include "../gloria_ddraw/gloria_hdtext.h"
 
 #pragma comment(lib, "winmm.lib")
 
@@ -730,28 +729,6 @@ static std::wstring NormalizeMenuLabel(const std::wstring& s) {
     return out;
 }
 
-// HD text: ddraw.dll records strings drawn onto its surfaces and redraws them at window resolution
-static void* HdTextBegin(HDC hdc, const GloriaTextCmd& cmd) {
-    static PFN_GloriaTextBegin s_begin = nullptr;
-    static bool s_tried = false;
-    if (!s_tried) {
-        s_tried = true;
-        HMODULE hDd = GetModuleHandleA("ddraw.dll");
-        if (hDd) s_begin = reinterpret_cast<PFN_GloriaTextBegin>(GetProcAddress(hDd, "Gloria_TextBegin"));
-    }
-    return s_begin ? s_begin(hdc, &cmd) : nullptr;
-}
-
-static void HdTextEnd(void* token) {
-    static PFN_GloriaTextEnd s_end = nullptr;
-    if (!token) return;
-    if (!s_end) {
-        HMODULE hDd = GetModuleHandleA("ddraw.dll");
-        if (hDd) s_end = reinterpret_cast<PFN_GloriaTextEnd>(GetProcAddress(hDd, "Gloria_TextEnd"));
-    }
-    if (s_end) s_end(token);
-}
-
 static BOOL WINAPI Hook_ExtTextOutA(
     HDC hdc, int x, int y, UINT options, const RECT* lprect,
     LPCSTR lpString, UINT c, const INT* lpDx) {
@@ -777,9 +754,6 @@ static BOOL WINAPI Hook_ExtTextOutA(
         if (lum <= 48) return TRUE;
     }
 
-    GloriaTextCmd cmd = { kGloriaExtTextOut, x, y, options & ~ETO_PDY, lprect ? *lprect : RECT{},
-                          lprect != nullptr, w.data(), static_cast<int>(w.size()), lum > 48 };
-    void* hdTok = HdTextBegin(hdc, cmd);
     // 8-way 1px black outline for all non-dark text (readable even on pure white backgrounds!)
     if (lum > 48) {
         int oldBk = SetBkMode(hdc, TRANSPARENT);
@@ -797,9 +771,7 @@ static BOOL WINAPI Hook_ExtTextOutA(
     }
     // lpDx holds one advance per ANSI *byte*; it does not match the UTF-16 (possibly translated) text.
     (void)lpDx;
-    BOOL ok = ExtTextOutW(hdc, x, y, options & ~ETO_PDY, lprect, w.data(), static_cast<UINT>(w.size()), nullptr);
-    HdTextEnd(hdTok);
-    return ok;
+    return ExtTextOutW(hdc, x, y, options & ~ETO_PDY, lprect, w.data(), static_cast<UINT>(w.size()), nullptr);
 }
 
 static BOOL WINAPI Hook_GetTextExtentPoint32A(HDC hdc, LPCSTR lpString, int c, LPSIZE psizl) {
@@ -826,12 +798,9 @@ static int WINAPI Hook_DrawTextA(HDC hdc, LPCSTR lpchText, int cchText, LPRECT l
     if (w.empty()) {
         return DrawTextA(hdc, lpchText, cchText, lprc, format);
     }
-    void* hdTok = nullptr;
     if (lprc && (format & DT_CALCRECT) == 0) {
         COLORREF origCol = GetTextColor(hdc);
         int lum = static_cast<int>(GetRValue(origCol)) + static_cast<int>(GetGValue(origCol)) + static_cast<int>(GetBValue(origCol));
-        GloriaTextCmd cmd = { kGloriaDrawText, 0, 0, format, *lprc, TRUE, w.data(), static_cast<int>(w.size()), lum > 48 };
-        hdTok = HdTextBegin(hdc, cmd);
         if (lum > 48) {
             int oldBk = SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, RGB(0, 0, 0));
@@ -848,9 +817,7 @@ static int WINAPI Hook_DrawTextA(HDC hdc, LPCSTR lpchText, int cchText, LPRECT l
             SetBkMode(hdc, oldBk);
         }
     }
-    int ret = DrawTextW(hdc, w.data(), static_cast<int>(w.size()), lprc, format);
-    HdTextEnd(hdTok);
-    return ret;
+    return DrawTextW(hdc, w.data(), static_cast<int>(w.size()), lprc, format);
 }
 
 static int WINAPI Hook_MessageBoxA(HWND hWnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType) {

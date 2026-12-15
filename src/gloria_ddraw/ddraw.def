@@ -3,5 +3,3 @@ EXPORTS
     DirectDrawCreate
     Gloria_MapCursorPos
     Gloria_UnmapCursorPos
-    Gloria_TextBegin
-    Gloria_TextEnd
