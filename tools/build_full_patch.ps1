@@ -772,6 +772,7 @@ foreach ($face in @("FACEBMP.bmp", "FACEBMP2.BMP")) {
 
 Copy-Item (Join-Path $repoRoot "build\gloria_hook\version.dll") (Join-Path $outDir "version.dll") -Force
 Copy-Item (Join-Path $repoRoot "build\gloria_ddraw\ddraw.dll")  (Join-Path $outDir "ddraw.dll")   -Force
+Copy-Item (Join-Path $repoRoot "src\gloria_ddraw\gloria_video.ini") (Join-Path $outDir "gloria_video.ini") -Force
 Copy-Item (Join-Path $repoRoot "tools\fix_wav_filenames.ps1")   (Join-Path $outDir "fix_wav_filenames.ps1") -Force
 Copy-Item (Join-Path $repoRoot "tools\extract_cd3_bgm.ps1")     (Join-Path $outDir "extract_cd3_bgm.ps1") -Force
 
@@ -809,7 +810,7 @@ if ($csc) {
     $zip = [System.IO.Compression.ZipFile]::Open($patchZip, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
         $entries = @(Get-ChildItem $outData -File | ForEach-Object { @($_.FullName, "data/$($_.Name)") }) +
-            @("version.dll", "ddraw.dll", "hergloria.exe", "Gogma.dat", "patch_new_files.txt" | Where-Object { Test-Path (Join-Path $outDir $_) } |
+            @("version.dll", "ddraw.dll", "gloria_video.ini", "hergloria.exe", "Gogma.dat", "patch_new_files.txt" | Where-Object { Test-Path (Join-Path $outDir $_) } |
                 ForEach-Object { @((Join-Path $outDir $_), $_) })
         for ($i = 0; $i -lt $entries.Count; $i += 2) {
             [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entries[$i], $entries[$i + 1], [System.IO.Compression.CompressionLevel]::Optimal)
@@ -907,6 +908,7 @@ if exist "%~dp0Gogma.dat" copy /y "%~dp0Gogma.dat" "%TARGET%\Gogma.dat" >nul || 
 del /f /q "%TARGET%\ddraw.ini" 2>nul
 copy /y "%~dp0version.dll" "%TARGET%\version.dll" >nul || goto :copyfail
 copy /y "%~dp0ddraw.dll"   "%TARGET%\ddraw.dll"   >nul || goto :copyfail
+if not exist "%TARGET%\gloria_video.ini" copy /y "%~dp0gloria_video.ini" "%TARGET%\gloria_video.ini" >nul
 
 echo [3/4] Installing Chinese scripts, localized images, and UI dictionary...
 xcopy /y /q "%~dp0data\*" "%TARGET%\data\" >nul || goto :copyfail
@@ -979,7 +981,7 @@ if exist "%TARGET%\backup_orig_data" (
     rmdir /s /q "%TARGET%\backup_orig_data"
 )
 for /f "usebackq delims=" %%N in ("%~dp0patch_new_files.txt") do del /f /q "%TARGET%\data\%%N" 2>nul
-del /f /q "%TARGET%\version.dll" "%TARGET%\ddraw.dll" "%TARGET%\ddraw.ini" "%TARGET%\data\ui_zh_cn.tsv" "%TARGET%\data\gloria_font.ttf" "%TARGET%\data\gloria_font_OFL.txt" 2>nul
+del /f /q "%TARGET%\version.dll" "%TARGET%\ddraw.dll" "%TARGET%\ddraw.ini" "%TARGET%\gloria_video.ini" "%TARGET%\data\ui_zh_cn.tsv" "%TARGET%\data\gloria_font.ttf" "%TARGET%\data\gloria_font_OFL.txt" 2>nul
 echo [OK] Patch removed and original scripts/images restored (the music folder was kept).
 pause
 '@

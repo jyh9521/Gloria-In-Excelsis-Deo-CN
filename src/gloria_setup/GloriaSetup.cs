@@ -2,7 +2,7 @@
 // - CD2 (Setup_CD2.exe, InstallFactory archive): hergloria.exe, SMSound.dll, linker2.exe, data\*
 // - CD1 (Setup_Gloria.exe): voice / sound effect WAVs, opening AVI
 // - CD3: 23 Red Book audio tracks -> music\trackNN.wav (played by version.dll)
-// then installs the Chinese patch embedded in this exe as patch.zip (v4.0.3 exe + data\, version.dll, ddraw.dll).
+// then installs the Chinese patch embedded in this exe as patch.zip (v4.0.3 exe + data\, version.dll, ddraw.dll, gloria_video.ini).
 // Sources can be disc images (.mds/.mdf, .iso, .cue+.bin) or mounted / physical drives.
 // Written for C# 5 so the csc.exe that ships with .NET Framework 4.x can build it (no Visual Studio).
 using System;
@@ -613,6 +613,12 @@ namespace GloriaSetup
                         dataCount++;
                     }
                     else if (name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) dest = Path.Combine(target, name);
+                    else if (full == "gloria_video.ini")
+                    {
+                        // video settings: keep the player's own file on reinstall
+                        dest = Path.Combine(target, name);
+                        if (File.Exists(dest)) continue;
+                    }
                     else if (full == "hergloria.exe" || full == "Gogma.dat")
                     {
                         // v4.0.3 executable + data replace the CD v4.0.0 ones; keep the originals for uninstall

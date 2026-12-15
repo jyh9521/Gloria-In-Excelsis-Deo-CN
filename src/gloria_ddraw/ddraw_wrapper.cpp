@@ -53,8 +53,9 @@ static void LoadVideoConfig() {
     char* slash = strrchr(path, '\\');
     if (n == 0 || n >= MAX_PATH || !slash) return;
     strcpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - path), "gloria_video.ini");
-    char buf[32] = {};
+    char buf[64] = {};
     GetPrivateProfileStringA("Video", "Filter", "sharp", buf, sizeof(buf), path);
+    buf[strcspn(buf, " \t;")] = '\0';   // tolerate a trailing comment
     if (_stricmp(buf, "smooth") == 0)     g_filter = kFilterSmooth;
     else if (_stricmp(buf, "pixel") == 0) g_filter = kFilterPixel;
     else if (_stricmp(buf, "gdi") == 0)   g_filter = kFilterGdi;
