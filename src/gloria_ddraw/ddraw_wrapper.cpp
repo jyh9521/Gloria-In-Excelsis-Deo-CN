@@ -33,6 +33,7 @@ static DWORD   g_savedExStyle = 0;
 
 // Cached destination rect inside client area (updated on Present/Resize)
 static RECT    g_dstRect    = { 0, 0, 640, 480 };
+static POINT   g_cursorGame = { -1000, -1000 };   // last cursor position handed to the game
 
 // Optional gloria_video.ini next to the exe:
 //   [Video]
@@ -159,6 +160,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI Gloria_MapCursorPos(LPPOINT pt) {
     pt->x = gx;
     pt->y = gy;
     if (inClient) s_last = *pt;
+    g_cursorGame = *pt;
     return TRUE;
 }
 
@@ -364,17 +366,33 @@ static void CopyRectIn(uint8_t* bits, int pitch, const RECT& r, const uint16_t* 
     }
 }
 
-static int CountMismatch(const uint8_t* bits, int pitch, const RECT& r, const uint16_t* data) {
-    int w = r.right - r.left, n = 0;
-    for (int y = r.top; y < r.bottom; ++y, data += w) {
-        const uint16_t* row = reinterpret_cast<const uint16_t*>(bits + y * pitch) + r.left;
-        for (int x = 0; x < w; ++x) n += (row[x] != data[x]);
-    }
-    return n;
+// The engine draws its own pointer sprite at the cursor; that area may differ from a
+// recorded string without the string being gone.
+static RECT PointerArea() {
+    return { g_cursorGame.x - 4, g_cursorGame.y - 4, g_cursorGame.x + 40, g_cursorGame.y + 48 };
 }
 
-// Puts "before" back where the frame still shows "after"; other pixels (a sprite or the
-// pointer drawn over the string) stay and are marked in occ (dilated by one pixel) so the
+// A recorded string is still on screen only when every pixel it covers is exactly as it was
+// right after drawing, the pointer area excepted. Anything else (fades, overlapping
+// windows, partial redraws) falls back to the original low-res pixels.
+static bool TextIntact(const uint8_t* bits, int pitch, const RECT& r, const uint16_t* data) {
+    RECT p = PointerArea();
+    int w = r.right - r.left;
+    for (int y = r.top; y < r.bottom; ++y, data += w) {
+        const uint16_t* row = reinterpret_cast<const uint16_t*>(bits + y * pitch) + r.left;
+        bool rowInPtr = y >= p.top && y < p.bottom;
+        for (int x = 0; x < w; ++x) {
+            if (row[x] == data[x]) continue;
+            int cx = r.left + x;
+            if (rowInPtr && cx >= p.left && cx < p.right) continue;
+            return false;
+        }
+    }
+    return true;
+}
+
+// Puts "before" back where the frame still shows "after"; other pixels (the pointer drawn
+// over the string) stay and are marked in occ (dilated by one pixel) so the
 // HD string is not drawn over them.
 static void RestoreText(uint8_t* bits, int pitch, const RECT& r, const uint16_t* after, const uint16_t* before,
                         uint8_t* occ, int ow, int oh) {
@@ -1183,8 +1201,7 @@ public:
         // Records under the new string whose pixels already changed are gone for good
         for (size_t i = m_texts.size(); i-- > 0;) {
             RECT rb = m_texts[i].Bounds();
-            int area = (rb.right - rb.left) * (rb.bottom - rb.top);
-            if (RectsOverlap(rb, b) && CountMismatch(m_bits, m_pitch, rb, m_texts[i].item->after.data()) * 2 > area) {
+            if (RectsOverlap(rb, b) && !TextIntact(m_bits, m_pitch, rb, m_texts[i].item->after.data())) {
                 m_texts.erase(m_texts.begin() + static_cast<ptrdiff_t>(i));
             }
         }
@@ -1274,14 +1291,13 @@ public:
             int wp = m_w * 2;
             for (int y = 0; y < m_h; ++y) memcpy(work + y * wp, m_bits + y * m_pitch, static_cast<size_t>(wp));
             g_occMask.assign(static_cast<size_t>(m_w) * m_h, 0);
-            // Newest first: a record is valid while most of its "after" pixels are still on screen
+            // Newest first: a record is valid while its "after" pixels are still on screen
             std::vector<TextRef> valid;
             RECT lim = { 0, 0, m_w, m_h };
             for (size_t i = m_texts.size(); i-- > 0;) {
                 const TextRef& tr = m_texts[i];
                 RECT rb = tr.Bounds();
-                int area = (rb.right - rb.left) * (rb.bottom - rb.top);
-                if (RectInside(rb, lim) && CountMismatch(work, wp, rb, tr.item->after.data()) * 2 <= area) {
+                if (RectInside(rb, lim) && TextIntact(work, wp, rb, tr.item->after.data())) {
                     RestoreText(work, wp, rb, tr.item->after.data(), tr.item->before.data(), g_occMask.data(), m_w, m_h);
                     valid.push_back(tr);
                 } else {
