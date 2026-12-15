@@ -332,14 +332,47 @@ struct TextItem {
     int                   bkMode;
     UINT                  align;
     GloriaTextCmd         cmd;      // cmd.text is not kept (see text)
+    uint64_t              key;      // hash of everything except position (see MakeKey)
 };
+
+// Menus redraw the same strings every frame; strings that look the same must not force
+// the HD layer to be redrawn
+static uint64_t MakeKey(const TextItem& it) {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](const void* p, size_t n) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    };
+    mix(it.text.data(), it.text.size() * sizeof(wchar_t));
+    mix(&it.font, sizeof(it.font));
+    mix(&it.color, sizeof(it.color));
+    mix(&it.bkColor, sizeof(it.bkColor));
+    mix(&it.bkMode, sizeof(it.bkMode));
+    mix(&it.align, sizeof(it.align));
+    mix(&it.cmd.kind, sizeof(it.cmd.kind));
+    mix(&it.cmd.flags, sizeof(it.cmd.flags));
+    mix(&it.cmd.hasRect, sizeof(it.cmd.hasRect));
+    mix(&it.cmd.outline, sizeof(it.cmd.outline));
+    int rw = it.cmd.rect.right - it.cmd.rect.left, rh = it.cmd.rect.bottom - it.cmd.rect.top;
+    mix(&rw, sizeof(rw));
+    mix(&rh, sizeof(rh));
+    return h;
+}
 
 struct TextRef {
     std::shared_ptr<const TextItem> item;
     int dx;
     int dy;
     RECT Bounds() const { RECT r = item->bounds; OffsetRect(&r, dx, dy); return r; }
-    bool operator==(const TextRef& o) const { return item == o.item && dx == o.dx && dy == o.dy; }
+    // Same string at the same place (possibly a fresh record of an identical redraw)
+    bool Same(const TextRef& o) const {
+        if (item == o.item) return dx == o.dx && dy == o.dy;
+        const TextItem& a = *item;
+        const TextItem& b = *o.item;
+        return a.key == b.key && a.text == b.text &&
+               a.cmd.x + dx == b.cmd.x + o.dx && a.cmd.y + dy == b.cmd.y + o.dy &&
+               a.cmd.rect.left + dx == b.cmd.rect.left + o.dx && a.cmd.rect.top + dy == b.cmd.rect.top + o.dy;
+    }
 };
 
 static const size_t kMaxTextsPerSurface = 256;
@@ -478,21 +511,32 @@ public:
             m_drawn.clear();
             m_sig.clear();
             full = true;
-        } else if (texts == m_sig) {
-            return false;
         }
         std::vector<RECT> drawn;
         drawn.reserve(texts.size());
-        RECT d = {};
-        for (const RECT& r : m_drawn) UnionRect(&d, &d, &r);
         RECT c = {};
         for (const TextRef& t : texts) {
             RECT r = ScaledBounds(t);
             drawn.push_back(r);
-            UnionRect(&d, &d, &r);
             UnionRect(&c, &c, &r);
         }
-        if (full) d = { 0, 0, w, h };
+        // Only strings that appeared or disappeared need redrawing
+        RECT d = {};
+        if (full) {
+            d = { 0, 0, w, h };
+        } else {
+            std::vector<char> matched(m_sig.size(), 0);
+            for (size_t i = 0; i < texts.size(); ++i) {
+                bool found = false;
+                for (size_t j = 0; j < m_sig.size(); ++j) {
+                    if (!matched[j] && texts[i].Same(m_sig[j])) { matched[j] = 1; found = true; break; }
+                }
+                if (!found) UnionRect(&d, &d, &drawn[i]);
+            }
+            for (size_t j = 0; j < m_sig.size(); ++j) {
+                if (!matched[j]) UnionRect(&d, &d, &m_drawn[j]);
+            }
+        }
         m_sig = texts;
         m_drawn.swap(drawn);
         content = c;
@@ -505,7 +549,9 @@ public:
         for (HDC dc : dcs) {
             int saved = SaveDC(dc);
             IntersectClipRect(dc, d.left, d.top, d.right, d.bottom);
-            for (const TextRef& t : texts) DrawItem(dc, t);
+            for (size_t i = 0; i < texts.size(); ++i) {
+                if (RectsOverlap(m_drawn[i], d)) DrawItem(dc, texts[i]);
+            }
             RestoreDC(dc, saved);
         }
         GdiFlush();
@@ -1218,6 +1264,7 @@ public:
         it->align   = GetTextAlign(hdc);
         it->cmd     = cmd;
         it->cmd.text = nullptr;
+        it->key = MakeKey(*it);
         s_pending = { this, it };
         return &s_pending;
     }
