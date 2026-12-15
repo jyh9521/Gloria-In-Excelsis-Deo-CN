@@ -7,6 +7,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "../gloria_ddraw/gloria_hdtext.h"
 
 #pragma comment(lib, "winmm.lib")
 
@@ -729,6 +730,28 @@ static std::wstring NormalizeMenuLabel(const std::wstring& s) {
     return out;
 }
 
+// HD text: ddraw.dll records strings drawn onto its surfaces and redraws them at window resolution
+static void* HdTextBegin(HDC hdc, const GloriaTextCmd& cmd) {
+    static PFN_GloriaTextBegin s_begin = nullptr;
+    static bool s_tried = false;
+    if (!s_tried) {
+        s_tried = true;
+        HMODULE hDd = GetModuleHandleA("ddraw.dll");
+        if (hDd) s_begin = reinterpret_cast<PFN_GloriaTextBegin>(GetProcAddress(hDd, "Gloria_TextBegin"));
+    }
+    return s_begin ? s_begin(hdc, &cmd) : nullptr;
+}
+
+static void HdTextEnd(void* token) {
+    static PFN_GloriaTextEnd s_end = nullptr;
+    if (!token) return;
+    if (!s_end) {
+        HMODULE hDd = GetModuleHandleA("ddraw.dll");
+        if (hDd) s_end = reinterpret_cast<PFN_GloriaTextEnd>(GetProcAddress(hDd, "Gloria_TextEnd"));
+    }
+    if (s_end) s_end(token);
+}
+
 static BOOL WINAPI Hook_ExtTextOutA(
     HDC hdc, int x, int y, UINT options, const RECT* lprect,
     LPCSTR lpString, UINT c, const INT* lpDx) {
@@ -754,6 +777,9 @@ static BOOL WINAPI Hook_ExtTextOutA(
         if (lum <= 48) return TRUE;
     }
 
+    GloriaTextCmd cmd = { kGloriaExtTextOut, x, y, options & ~ETO_PDY, lprect ? *lprect : RECT{},
+                          lprect != nullptr, w.data(), static_cast<int>(w.size()), lum > 48 };
+    void* hdTok = HdTextBegin(hdc, cmd);
     // 8-way 1px black outline for all non-dark text (readable even on pure white backgrounds!)
     if (lum > 48) {
         int oldBk = SetBkMode(hdc, TRANSPARENT);
@@ -771,7 +797,9 @@ static BOOL WINAPI Hook_ExtTextOutA(
     }
     // lpDx holds one advance per ANSI *byte*; it does not match the UTF-16 (possibly translated) text.
     (void)lpDx;
-    return ExtTextOutW(hdc, x, y, options & ~ETO_PDY, lprect, w.data(), static_cast<UINT>(w.size()), nullptr);
+    BOOL ok = ExtTextOutW(hdc, x, y, options & ~ETO_PDY, lprect, w.data(), static_cast<UINT>(w.size()), nullptr);
+    HdTextEnd(hdTok);
+    return ok;
 }
 
 static BOOL WINAPI Hook_GetTextExtentPoint32A(HDC hdc, LPCSTR lpString, int c, LPSIZE psizl) {
@@ -798,9 +826,12 @@ static int WINAPI Hook_DrawTextA(HDC hdc, LPCSTR lpchText, int cchText, LPRECT l
     if (w.empty()) {
         return DrawTextA(hdc, lpchText, cchText, lprc, format);
     }
+    void* hdTok = nullptr;
     if (lprc && (format & DT_CALCRECT) == 0) {
         COLORREF origCol = GetTextColor(hdc);
         int lum = static_cast<int>(GetRValue(origCol)) + static_cast<int>(GetGValue(origCol)) + static_cast<int>(GetBValue(origCol));
+        GloriaTextCmd cmd = { kGloriaDrawText, 0, 0, format, *lprc, TRUE, w.data(), static_cast<int>(w.size()), lum > 48 };
+        hdTok = HdTextBegin(hdc, cmd);
         if (lum > 48) {
             int oldBk = SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, RGB(0, 0, 0));
@@ -817,7 +848,9 @@ static int WINAPI Hook_DrawTextA(HDC hdc, LPCSTR lpchText, int cchText, LPRECT l
             SetBkMode(hdc, oldBk);
         }
     }
-    return DrawTextW(hdc, w.data(), static_cast<int>(w.size()), lprc, format);
+    int ret = DrawTextW(hdc, w.data(), static_cast<int>(w.size()), lprc, format);
+    HdTextEnd(hdTok);
+    return ret;
 }
 
 static int WINAPI Hook_MessageBoxA(HWND hWnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType) {
@@ -914,6 +947,134 @@ static __declspec(naked) void Trampoline_DrawSpriteEx() {
     }
 }
 
+// ----------------------------------------------------------------------------
+// ESC closes the status / inventory screens. Those screens run a modal loop
+// (0x00470708, state byte [obj+0xCD8], obj = [0x005443A4]) whose only way out is
+// clicking the EXIT button. ESC is turned into one synthetic click on that button:
+// the next cursor read returns the button centre and the next LBUTTON poll
+// (0x0047CECC -> GetAsyncKeyState) reports a fresh press.
+// ----------------------------------------------------------------------------
+static volatile DWORD g_menuLoopTick = 0;   // last time the modal loop read the cursor
+static volatile int   g_escPhase     = 0;   // 0 idle, 1 armed, 2 cursor delivered
+static DWORD g_escTick    = 0;
+static POINT g_escClickPt = {};
+
+static void __stdcall MarkMenuLoop() { g_menuLoopTick = GetTickCount(); }
+
+// 0x0047075D: call 0x0050937C (read cursor) inside the modal loop
+static __declspec(naked) void Trampoline_MenuLoopCursor() {
+    __asm {
+        pushad
+        call MarkMenuLoop
+        popad
+        push 0x0050937C
+        ret
+    }
+}
+
+static bool ArmEscExitClick() {
+    if (GetTickCount() - g_menuLoopTick > 250) return false;
+    const BYTE* obj = *reinterpret_cast<const BYTE* const*>(0x005443A4);
+    if (!obj) return false;
+    BYTE st = obj[0xCD8];
+    int cx, cy;
+    if (st == 6) {
+        // Status screen: button 2 (EXIT), Bounds(x, y, w, h) at 0x0054ABE4
+        const int* b = reinterpret_cast<const int*>(0x0054ABE4);
+        if (b[2] <= 0 || b[3] <= 0) return false;
+        cx = b[0] + b[2] / 2;
+        cy = b[1] + b[3] / 2;
+    } else if (st == 4 || st == 12) {
+        // Character screens: id -1 (EXIT), Rect(l, t, r, b) at 0x0054AA3C
+        const int* r = reinterpret_cast<const int*>(0x0054AA3C);
+        if (r[2] <= r[0] || r[3] <= r[1]) return false;
+        cx = (r[0] + r[2]) / 2;
+        cy = (r[1] + r[3]) / 2;
+    } else {
+        return false;
+    }
+    if (cx < 0 || cx >= 640 || cy < 0 || cy >= 480) return false;
+    g_escClickPt.x = cx;
+    g_escClickPt.y = cy;
+    g_escTick  = GetTickCount();
+    g_escPhase = 1;
+    LogMsg("ESC -> exit click (state %u) at %d,%d", st, cx, cy);
+    return true;
+}
+
+static SHORT WINAPI Hook_GetAsyncKeyState(int vKey) {
+    if (g_escPhase != 0 && GetTickCount() - g_escTick > 500) g_escPhase = 0;
+    if (vKey == VK_LBUTTON && g_escPhase == 2) {
+        g_escPhase = 0;
+        return static_cast<SHORT>(0x8001);
+    }
+    return GetAsyncKeyState(vKey);
+}
+
+// ----------------------------------------------------------------------------
+// Field clicks: the engine maps the cursor to the floor tile under it
+// (0x0047EDC4 PixelToTile at 0x004AC47E) and only reacts to characters standing
+// on that exact tile. When the tile is empty, look further down the screen: a
+// character drawn over the cursor stands on a tile below it. The first occupied
+// tile (map layer 2, the character layer) within one sprite height is used.
+// ----------------------------------------------------------------------------
+static int MapCharLayer(const BYTE* map, int tx, int ty) {
+    int w = *reinterpret_cast<const int*>(map + 0x174);
+    int h = *reinterpret_cast<const int*>(map + 0x178);
+    if (tx < 0 || ty < 0 || tx >= w || ty >= h) return 0;
+    const BYTE* cells = *reinterpret_cast<const BYTE* const*>(map + 4);
+    if (!cells) return 0;
+    return cells[(ty * w + tx) * 10 + 9];
+}
+
+static void PixelToTile(const BYTE* map, const int* pt, int* out) {
+    __asm {
+        mov eax, map
+        mov edx, pt
+        mov ecx, out
+        mov esi, 0x0047EDC4
+        call esi
+    }
+}
+
+static void __stdcall FieldPickTile(BYTE* const* pObj, const BYTE* map, const int* worldPt, int* outTile) {
+    PixelToTile(map, worldPt, outTile);
+    if (!map || !pObj || !*pObj) return;
+    if (MapCharLayer(map, outTile[0], outTile[1]) != 0) return;
+    const BYTE* obj = *pObj;
+    int idx = *reinterpret_cast<const int*>(obj + 0x1F8);
+    const BYTE* player = (idx >= 0 && idx < 16)
+        ? *reinterpret_cast<const BYTE* const*>(obj + 0x242C + idx * 4) : nullptr;
+    for (int dy = 8; dy <= 72; dy += 8) {
+        int p[2] = { worldPt[0], worldPt[1] + dy };
+        int t[2];
+        PixelToTile(map, p, t);
+        if (player && t[0] == *reinterpret_cast<const int*>(player + 0x14) &&
+                      t[1] == *reinterpret_cast<const int*>(player + 0x18)) {
+            continue;
+        }
+        if (MapCharLayer(map, t[0], t[1]) != 0) {
+            outTile[0] = t[0];
+            outTile[1] = t[1];
+            return;
+        }
+    }
+}
+
+// 0x004AC47E: call 0x0047EDC4 (eax = map, edx = &worldPt, ecx = &outTile), ebx -> field object
+static __declspec(naked) void Trampoline_FieldPickTile() {
+    __asm {
+        pushad
+        push ecx
+        push edx
+        push eax
+        push ebx
+        call FieldPickTile
+        popad
+        ret
+    }
+}
+
 static BOOL WINAPI Hook_GetCursorPos(LPPOINT lpPoint) {
     BOOL ok = GetCursorPos(lpPoint);
     if (!ok || !lpPoint) return ok;
@@ -929,6 +1090,15 @@ static BOOL WINAPI Hook_GetCursorPos(LPPOINT lpPoint) {
     }
     if (g_mapCursorPos) {
         g_mapCursorPos(lpPoint);
+    }
+    if (g_escPhase != 0) {
+        if (GetTickCount() - g_escTick > 500) {
+            g_escPhase = 0;
+        } else {
+            *lpPoint = g_escClickPt;
+            g_escPhase = 2;
+            return TRUE;
+        }
     }
     g_lastGamePt = *lpPoint;
     return TRUE;
@@ -1009,6 +1179,9 @@ static BOOL WINAPI Hook_PeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin,
         switch (lpMsg->message) {
         case WM_KEYDOWN:
             EnterKeyboardMode();
+            if (lpMsg->wParam == VK_ESCAPE && ArmEscExitClick()) {
+                lpMsg->message = WM_NULL;   // keep the engine from seeing the ESC itself
+            }
             break;
         case WM_LBUTTONDOWN:
         case WM_RBUTTONDOWN:
@@ -1156,6 +1329,18 @@ static bool ApplyVerifiedPatches() {
     DWORD relSpriteEx = reinterpret_cast<DWORD>(&Trampoline_DrawSpriteEx) - (0x0050B358 + 5);
     memcpy(rep_spriteex + 1, &relSpriteEx, 4);
 
+    // Mark the status/inventory modal loop so ESC can close it
+    static const BYTE exp_menuloop[] = { 0xE8, 0x1A, 0x8C, 0x09, 0x00 }; // 0x0047075D: call 0x0050937C
+    BYTE rep_menuloop[5] = { 0xE8, 0, 0, 0, 0 };
+    DWORD relMenuLoop = reinterpret_cast<DWORD>(&Trampoline_MenuLoopCursor) - (0x0047075D + 5);
+    memcpy(rep_menuloop + 1, &relMenuLoop, 4);
+
+    // Click anywhere on a character's sprite, not only the tile under its feet
+    static const BYTE exp_pick[] = { 0xE8, 0x41, 0x29, 0xFD, 0xFF }; // 0x004AC47E: call 0x0047EDC4
+    BYTE rep_pick[5] = { 0xE8, 0, 0, 0, 0 };
+    DWORD relPick = reinterpret_cast<DWORD>(&Trampoline_FieldPickTile) - (0x004AC47E + 5);
+    memcpy(rep_pick + 1, &relPick, 4);
+
     // Center-align all TMenu items (0x005030F7: call 0x00502B78)
     static const BYTE exp_menuc[] = { 0xE8, 0x7C, 0xFA, 0xFF, 0xFF };
     BYTE rep_menuc[5] = { 0xE8, 0, 0, 0, 0 };
@@ -1182,6 +1367,8 @@ static bool ApplyVerifiedPatches() {
         { "UX_OptionMenuStayLoop",   0x00506739, sizeof(exp_optloop), exp_optloop, rep_optloop },
         { "UX_HidePointerSprite",    0x0050B7A4, sizeof(exp_sprite),   exp_sprite,   rep_sprite   },
         { "UX_HidePointerSpriteEx",  0x0050B358, sizeof(exp_spriteex), exp_spriteex, rep_spriteex },
+        { "UX_EscClosesStatus",      0x0047075D, sizeof(exp_menuloop), exp_menuloop, rep_menuloop },
+        { "UX_ClickCharacterBody",   0x004AC47E, sizeof(exp_pick),     exp_pick,     rep_pick     },
     };
 
     for (const auto& p : patches) {
@@ -1264,6 +1451,7 @@ static void InitGloriaHook() {
         { "user32!GetCursorPos",         0x006446A4, reinterpret_cast<void*>(&Hook_GetCursorPos)          },
         { "user32!SetCursorPos",         0x00644540, reinterpret_cast<void*>(&Hook_SetCursorPos)          },
         { "user32!PeekMessageA",         0x00644590, reinterpret_cast<void*>(&Hook_PeekMessageA)          },
+        { "user32!GetAsyncKeyState",     0x006446C0, reinterpret_cast<void*>(&Hook_GetAsyncKeyState)      },
         { "kernel32!Sleep",              0x006442A4, reinterpret_cast<void*>(&Hook_Sleep)                 },
         { "winmm!sndPlaySoundA",         0x006447EC, reinterpret_cast<void*>(&Hook_sndPlaySoundA)         },
         { "winmm!mciSendCommandA",       0x006447F0, reinterpret_cast<void*>(&Hook_mciSendCommandA)       },
