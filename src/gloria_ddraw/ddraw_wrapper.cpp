@@ -8,12 +8,16 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <string>
 #include <vector>
+#include "gloria_hdtext.h"
 
 // ============================================================================
 // Minimal, native 16-bit RGB565 DirectDraw 2 wrapper for Gloria in Excelsis Deo
 // - Zero third-party / OpenGL driver dependencies (Delphi 5 FPU-safe!)
 // - 4:3 aspect-ratio scaling: Direct3D 11 sharpened upscale, GDI HALFTONE fallback
+// - HD text: strings drawn through the text hooks are redrawn at window resolution
 // - Resizable window + Maximize + Alt+Enter borderless fullscreen
 // - Exports Gloria_MapCursorPos & Gloria_UnmapCursorPos for exact mouse/key mapping
 // ============================================================================
@@ -34,9 +38,11 @@ static RECT    g_dstRect    = { 0, 0, 640, 480 };
 //   [Video]
 //   Filter=sharp | smooth | pixel | gdi   (default sharp)
 //   Sharpness=0..100                       (default 50, sharp filter only)
+//   HDText=1 | 0                           (default 1)
 enum VideoFilter { kFilterSharp = 0, kFilterSmooth = 1, kFilterPixel = 2, kFilterGdi = 3 };
 static int  g_filter    = kFilterSharp;
 static int  g_sharpness = 50;
+static bool g_hdText    = true;
 static bool g_cfgLoaded = false;
 
 static void LoadVideoConfig() {
@@ -56,6 +62,7 @@ static void LoadVideoConfig() {
     g_sharpness = static_cast<int>(GetPrivateProfileIntA("Video", "Sharpness", 50, path));
     if (g_sharpness < 0) g_sharpness = 0;
     if (g_sharpness > 100) g_sharpness = 100;
+    g_hdText = GetPrivateProfileIntA("Video", "HDText", 1, path) != 0;
 }
 
 static const UINT_PTR kPresentTimer = 0x47A1;
@@ -305,18 +312,346 @@ static void FillRGB565PixelFormat(DDPIXELFORMAT* pf) {
 }
 
 // ============================================================================
+// Recorded text (HD text)
+// Each string drawn onto a surface DC keeps the pixels under it before and after
+// drawing. Blits carry the records along with the pixels. On present the records
+// whose pixels are still intact are removed from a copy of the frame (restoring
+// the "before" pixels, newest first) and redrawn at window resolution on top of
+// the upscaled picture.
+// ============================================================================
+struct TextItem {
+    RECT                  bounds;   // surface coordinates when recorded
+    std::vector<uint16_t> before;
+    std::vector<uint16_t> after;
+    std::wstring          text;
+    LOGFONTW              font;
+    COLORREF              color;
+    COLORREF              bkColor;
+    int                   bkMode;
+    UINT                  align;
+    GloriaTextCmd         cmd;      // cmd.text is not kept (see text)
+};
+
+struct TextRef {
+    std::shared_ptr<const TextItem> item;
+    int dx;
+    int dy;
+    RECT Bounds() const { RECT r = item->bounds; OffsetRect(&r, dx, dy); return r; }
+    bool operator==(const TextRef& o) const { return item == o.item && dx == o.dx && dy == o.dy; }
+};
+
+static const size_t kMaxTextsPerSurface = 256;
+
+static bool RectInside(const RECT& in, const RECT& out) {
+    return in.left >= out.left && in.top >= out.top && in.right <= out.right && in.bottom <= out.bottom;
+}
+
+static bool RectsOverlap(const RECT& a, const RECT& b) {
+    return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+}
+
+static void CopyRectOut(const uint8_t* bits, int pitch, const RECT& r, uint16_t* dst) {
+    int w = r.right - r.left;
+    for (int y = r.top; y < r.bottom; ++y, dst += w) {
+        memcpy(dst, bits + y * pitch + r.left * 2, static_cast<size_t>(w) * 2);
+    }
+}
+
+static void CopyRectIn(uint8_t* bits, int pitch, const RECT& r, const uint16_t* src) {
+    int w = r.right - r.left;
+    for (int y = r.top; y < r.bottom; ++y, src += w) {
+        memcpy(bits + y * pitch + r.left * 2, src, static_cast<size_t>(w) * 2);
+    }
+}
+
+static int CountMismatch(const uint8_t* bits, int pitch, const RECT& r, const uint16_t* data) {
+    int w = r.right - r.left, n = 0;
+    for (int y = r.top; y < r.bottom; ++y, data += w) {
+        const uint16_t* row = reinterpret_cast<const uint16_t*>(bits + y * pitch) + r.left;
+        for (int x = 0; x < w; ++x) n += (row[x] != data[x]);
+    }
+    return n;
+}
+
+// Puts "before" back where the frame still shows "after"; other pixels (a sprite or the
+// pointer drawn over the string) stay and are marked in occ (dilated by one pixel) so the
+// HD string is not drawn over them.
+static void RestoreText(uint8_t* bits, int pitch, const RECT& r, const uint16_t* after, const uint16_t* before,
+                        uint8_t* occ, int ow, int oh) {
+    int w = r.right - r.left;
+    for (int y = r.top; y < r.bottom; ++y, after += w, before += w) {
+        uint16_t* row = reinterpret_cast<uint16_t*>(bits + y * pitch) + r.left;
+        for (int x = 0; x < w; ++x) {
+            if (row[x] == after[x]) { row[x] = before[x]; continue; }
+            int cx = r.left + x;
+            for (int yy = (std::max)(0, y - 1); yy <= (std::min)(oh - 1, y + 1); ++yy) {
+                for (int xx = (std::max)(0, cx - 1); xx <= (std::min)(ow - 1, cx + 1); ++xx) occ[yy * ow + xx] = 255;
+            }
+        }
+    }
+}
+
+// Area a string covers on the surface (outline included), from the DC's current font and alignment
+static bool ComputeTextBounds(HDC hdc, const GloriaTextCmd& cmd, RECT* out) {
+    TEXTMETRICW tm = {};
+    GetTextMetricsW(hdc, &tm);
+    RECT b;
+    if (cmd.kind == kGloriaDrawText) {
+        RECT r = cmd.rect;
+        RECT calc = r;
+        DrawTextW(hdc, cmd.text, cmd.len, &calc, (cmd.flags | DT_CALCRECT) & ~(DT_VCENTER | DT_BOTTOM));
+        int cw = calc.right - calc.left;
+        int ch = calc.bottom - calc.top;
+        int left = r.left;
+        if (cmd.flags & DT_CENTER)      left = r.left + ((r.right - r.left) - cw) / 2;
+        else if (cmd.flags & DT_RIGHT)  left = r.right - cw;
+        int top = r.top;
+        if (cmd.flags & DT_SINGLELINE) {
+            if (cmd.flags & DT_VCENTER)     top = r.top + ((r.bottom - r.top) - ch) / 2;
+            else if (cmd.flags & DT_BOTTOM) top = r.bottom - ch;
+        }
+        b = { left - 2, top - 2, left + cw + 2, top + ch + 2 };
+        if ((cmd.flags & DT_NOCLIP) == 0) {
+            RECT clip = r;
+            InflateRect(&clip, 1, 1);
+            IntersectRect(&b, &b, &clip);
+        }
+    } else {
+        SIZE sz = {};
+        GetTextExtentPoint32W(hdc, cmd.text, cmd.len, &sz);
+        UINT align = GetTextAlign(hdc);
+        int left = cmd.x;
+        if ((align & TA_CENTER) == TA_CENTER)     left = cmd.x - sz.cx / 2;
+        else if ((align & TA_RIGHT) == TA_RIGHT)  left = cmd.x - sz.cx;
+        int top = cmd.y;
+        if ((align & TA_BASELINE) == TA_BASELINE) top = cmd.y - tm.tmAscent;
+        else if ((align & TA_BOTTOM) == TA_BOTTOM) top = cmd.y - sz.cy;
+        b = { left - 2, top - 2, left + sz.cx + tm.tmOverhang + 2, top + sz.cy + 2 };
+        if (cmd.hasRect && (cmd.flags & ETO_CLIPPED)) IntersectRect(&b, &b, &cmd.rect);
+        if (cmd.hasRect && (cmd.flags & ETO_OPAQUE))  UnionRect(&b, &b, &cmd.rect);
+    }
+    *out = b;
+    return b.right > b.left && b.bottom > b.top;
+}
+
+// ============================================================================
+// HD text layer: recorded strings drawn at window resolution into a premultiplied
+// BGRA image. GDI has no alpha, so each change is drawn on black and on white and
+// coverage is recovered from the difference (grayscale antialiasing).
+// ============================================================================
+class HdTextLayer {
+public:
+    int    w = 0;
+    int    h = 0;
+    double scale = 0.0;
+    std::vector<uint32_t> rgba;     // premultiplied BGRA, w*h
+    RECT   content = {};            // union of drawn strings
+    RECT   dirty   = {};            // area changed by the last Update
+
+    ~HdTextLayer() { Release(); }
+
+    // Returns true when the image changed (see dirty)
+    bool Update(const std::vector<TextRef>& texts, int dw, int dh, double s) {
+        bool full = false;
+        if (dw != w || dh != h || s != scale) {
+            if (!Resize(dw, dh)) return false;
+            scale = s;
+            ClearFonts();
+            m_drawn.clear();
+            m_sig.clear();
+            full = true;
+        } else if (texts == m_sig) {
+            return false;
+        }
+        std::vector<RECT> drawn;
+        drawn.reserve(texts.size());
+        RECT d = {};
+        for (const RECT& r : m_drawn) UnionRect(&d, &d, &r);
+        RECT c = {};
+        for (const TextRef& t : texts) {
+            RECT r = ScaledBounds(t);
+            drawn.push_back(r);
+            UnionRect(&d, &d, &r);
+            UnionRect(&c, &c, &r);
+        }
+        if (full) d = { 0, 0, w, h };
+        m_sig = texts;
+        m_drawn.swap(drawn);
+        content = c;
+        dirty = d;
+        if (IsRectEmpty(&d)) return full;
+
+        FillRect(m_dcB, &d, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        FillRect(m_dcW, &d, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+        HDC dcs[2] = { m_dcB, m_dcW };
+        for (HDC dc : dcs) {
+            int saved = SaveDC(dc);
+            IntersectClipRect(dc, d.left, d.top, d.right, d.bottom);
+            for (const TextRef& t : texts) DrawItem(dc, t);
+            RestoreDC(dc, saved);
+        }
+        GdiFlush();
+        for (int y = d.top; y < d.bottom; ++y) {
+            const uint32_t* pb = m_pxB + y * w;
+            const uint32_t* pw = m_pxW + y * w;
+            uint32_t* po = rgba.data() + y * w;
+            for (int x = d.left; x < d.right; ++x) {
+                uint32_t b = pb[x], wv = pw[x];
+                int br = (b >> 16) & 0xFF, bg = (b >> 8) & 0xFF, bb = b & 0xFF;
+                int wr = (wv >> 16) & 0xFF, wg = (wv >> 8) & 0xFF, wb = wv & 0xFF;
+                int a = 255 - ((wr - br) + (wg - bg) + (wb - bb)) / 3;
+                if (a <= 0) { po[x] = 0; continue; }
+                if (a > 255) a = 255;
+                br = (std::min)(br, a); bg = (std::min)(bg, a); bb = (std::min)(bb, a);
+                po[x] = (static_cast<uint32_t>(a) << 24) | (br << 16) | (bg << 8) | bb;
+            }
+        }
+        return true;
+    }
+
+private:
+    HDC       m_dcB = nullptr, m_dcW = nullptr;
+    HBITMAP   m_bmB = nullptr, m_bmW = nullptr;
+    HGDIOBJ   m_oldB = nullptr, m_oldW = nullptr;
+    uint32_t* m_pxB = nullptr;
+    uint32_t* m_pxW = nullptr;
+    std::vector<TextRef> m_sig;
+    std::vector<RECT>    m_drawn;
+    struct FontEntry { LOGFONTW lf; HFONT font; };
+    std::vector<FontEntry> m_fonts;
+
+    int Sc(int v) const { return static_cast<int>(std::lround(v * scale)); }
+    int Outline() const { return (std::max)(1, static_cast<int>(std::lround(scale))); }
+
+    RECT ScaledBounds(const TextRef& t) const {
+        RECT r = t.Bounds();
+        int pad = Outline() + 2 + static_cast<int>(scale + 1.0);
+        RECT o = { static_cast<LONG>(std::floor(r.left * scale)) - pad, static_cast<LONG>(std::floor(r.top * scale)) - pad,
+                   static_cast<LONG>(std::ceil(r.right * scale)) + pad, static_cast<LONG>(std::ceil(r.bottom * scale)) + pad };
+        RECT lim = { 0, 0, w, h };
+        IntersectRect(&o, &o, &lim);
+        return o;
+    }
+
+    HFONT Font(const LOGFONTW& lf) {
+        for (const FontEntry& e : m_fonts) {
+            if (memcmp(&e.lf, &lf, sizeof(lf)) == 0) return e.font;
+        }
+        if (m_fonts.size() >= 64) ClearFonts();
+        HFONT f = CreateFontIndirectW(&lf);
+        if (f) m_fonts.push_back({ lf, f });
+        return f;
+    }
+
+    void ClearFonts() {
+        for (FontEntry& e : m_fonts) DeleteObject(e.font);
+        m_fonts.clear();
+    }
+
+    void DrawItem(HDC dc, const TextRef& t) {
+        const TextItem& it = *t.item;
+        LOGFONTW lf = it.font;
+        lf.lfHeight  = static_cast<LONG>(std::lround(lf.lfHeight * scale));
+        lf.lfWidth   = static_cast<LONG>(std::lround(lf.lfWidth * scale));
+        lf.lfQuality = ANTIALIASED_QUALITY;
+        HFONT f = Font(lf);
+        HGDIOBJ oldFont = f ? SelectObject(dc, f) : nullptr;
+        SetTextAlign(dc, it.align & ~TA_UPDATECP);
+        const GloriaTextCmd& c = it.cmd;
+        RECT rc = { Sc(c.rect.left + t.dx), Sc(c.rect.top + t.dy), Sc(c.rect.right + t.dx), Sc(c.rect.bottom + t.dy) };
+        if (c.kind == kGloriaDrawText && (c.flags & DT_WORDBREAK)) rc.right += Sc(1);
+        int x = Sc(c.x + t.dx), y = Sc(c.y + t.dy);
+        const wchar_t* str = it.text.c_str();
+        int len = static_cast<int>(it.text.size());
+
+        auto draw = [&](int ox, int oy, UINT opts) {
+            if (c.kind == kGloriaDrawText) {
+                RECT r = rc;
+                OffsetRect(&r, ox, oy);
+                DrawTextW(dc, str, len, &r, c.flags & ~DT_CALCRECT);
+            } else {
+                ExtTextOutW(dc, x + ox, y + oy, opts, c.hasRect ? &rc : nullptr, str, static_cast<UINT>(len), nullptr);
+            }
+        };
+        if (c.outline) {
+            int o = Outline();
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(0, 0, 0));
+            for (int oy = -o; oy <= o; ++oy) {
+                for (int ox = -o; ox <= o; ++ox) {
+                    if ((ox == 0 && oy == 0) || ox * ox + oy * oy > o * o + o) continue;
+                    draw(ox, oy, c.flags & ~(ETO_OPAQUE | ETO_PDY));
+                }
+            }
+        }
+        SetBkMode(dc, it.bkMode);
+        SetBkColor(dc, it.bkColor);
+        SetTextColor(dc, it.color);
+        draw(0, 0, c.flags & ~ETO_PDY);
+        if (oldFont) SelectObject(dc, oldFont);
+    }
+
+    bool Resize(int nw, int nh) {
+        Release();
+        if (nw <= 0 || nh <= 0) return false;
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth       = nw;
+        bi.bmiHeader.biHeight      = -nh;
+        bi.bmiHeader.biPlanes      = 1;
+        bi.bmiHeader.biBitCount    = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        HDC screen = ::GetDC(nullptr);
+        void* pb = nullptr;
+        void* pw = nullptr;
+        m_dcB = CreateCompatibleDC(screen);
+        m_dcW = CreateCompatibleDC(screen);
+        m_bmB = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &pb, nullptr, 0);
+        m_bmW = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &pw, nullptr, 0);
+        if (screen) ::ReleaseDC(nullptr, screen);
+        if (!m_dcB || !m_dcW || !m_bmB || !m_bmW) { Release(); return false; }
+        m_oldB = SelectObject(m_dcB, m_bmB);
+        m_oldW = SelectObject(m_dcW, m_bmW);
+        m_pxB = static_cast<uint32_t*>(pb);
+        m_pxW = static_cast<uint32_t*>(pw);
+        w = nw;
+        h = nh;
+        rgba.assign(static_cast<size_t>(nw) * nh, 0);
+        content = {};
+        return true;
+    }
+
+    void Release() {
+        if (m_dcB && m_oldB) SelectObject(m_dcB, m_oldB);
+        if (m_dcW && m_oldW) SelectObject(m_dcW, m_oldW);
+        if (m_bmB) DeleteObject(m_bmB);
+        if (m_bmW) DeleteObject(m_bmW);
+        if (m_dcB) DeleteDC(m_dcB);
+        if (m_dcW) DeleteDC(m_dcW);
+        m_dcB = m_dcW = nullptr;
+        m_bmB = m_bmW = nullptr;
+        m_oldB = m_oldW = nullptr;
+        m_pxB = m_pxW = nullptr;
+        w = h = 0;
+        scale = 0.0;
+    }
+};
+
+// ============================================================================
 // Direct3D 11 presenter: uploads the 640x480 frame and scales it in a pixel
-// shader (sharpened Catmull-Rom / bilinear / sharp-pixel). Loaded dynamically;
-// any failure falls back to GDI.
+// shader (sharpened Catmull-Rom / bilinear / sharp-pixel), then blends the HD
+// text layer. Loaded dynamically; any failure falls back to GDI.
 // ============================================================================
 static const char kShaderSrc[] = R"(
 Texture2D    src : register(t0);
+Texture2D    txt : register(t1);
+Texture2D    occ : register(t2);
 SamplerState lin : register(s0);
 SamplerState pnt : register(s1);
 cbuffer Params : register(b0) {
     float4 srcSize;   // w, h, 1/w, 1/h
     float4 dstInfo;   // dst x, dst y, scale x, scale y
-    float4 opts;      // sharpness, mode (0 sharp, 1 smooth, 2 pixel)
+    float4 opts;      // sharpness, mode (0 sharp, 1 smooth, 2 pixel), text layer on, occlusion mask on
 };
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 VSOut VSMain(uint id : SV_VertexID) {
@@ -371,6 +706,11 @@ float4 PSMain(VSOut i) : SV_Target {
         float3 cr = clamp(CatmullRom(i.uv), mn, mx);
         float3 bl = src.SampleLevel(lin, i.uv, 0).rgb;
         c = clamp(cr + opts.x * (cr - bl), mn, mx);
+    }
+    if (opts.z > 0.5) {
+        float4 t = txt.Load(int3(int2(i.pos.xy - dstInfo.xy), 0));
+        if (opts.w > 0.5) t *= 1.0 - occ.SampleLevel(pnt, i.uv, 0).r;
+        c = t.rgb + (1.0 - t.a) * c;
     }
     return float4(c, 1);
 }
@@ -484,7 +824,8 @@ public:
         return true;
     }
 
-    bool Present(const uint8_t* bits, int pitch, int w, int h, const RECT& dst, int cw, int ch) {
+    bool Present(const uint8_t* bits, int pitch, int w, int h, const RECT& dst, int cw, int ch,
+                 const HdTextLayer* layer, bool layerChanged, const uint8_t* occMask) {
         FpuGuard fpu;
         if (!ok) return false;
         if (cw != m_bbW || ch != m_bbH) {
@@ -506,6 +847,44 @@ public:
         }
         m_ctx->UpdateSubresource(m_src, 0, nullptr, m_conv.data(), static_cast<UINT>(w * 4), 0);
 
+        bool useText = layer && layer->w > 0 && !IsRectEmpty(&layer->content);
+        if (layer && layer->w > 0) {
+            bool fresh = (m_txtW != layer->w || m_txtH != layer->h);
+            if (!EnsureTexture(m_txt, m_txtSrv, m_txtW, m_txtH, layer->w, layer->h)) return Fail();
+            RECT up = fresh ? RECT{ 0, 0, layer->w, layer->h } : (layerChanged ? layer->dirty : RECT{});
+            if (!IsRectEmpty(&up)) {
+                D3D11_BOX box = { static_cast<UINT>(up.left), static_cast<UINT>(up.top), 0,
+                                  static_cast<UINT>(up.right), static_cast<UINT>(up.bottom), 1 };
+                m_ctx->UpdateSubresource(m_txt, 0, &box, layer->rgba.data() + up.top * layer->w + up.left,
+                                         static_cast<UINT>(layer->w * 4), 0);
+            }
+        }
+
+        bool useOcc = useText && occMask;
+        if (useOcc) {
+            if (!m_occ || m_occW != w || m_occH != h) {
+                SafeRelease(m_occSrv);
+                SafeRelease(m_occ);
+                m_occW = m_occH = 0;
+                D3D11_TEXTURE2D_DESC td = {};
+                td.Width = static_cast<UINT>(w);
+                td.Height = static_cast<UINT>(h);
+                td.MipLevels = 1;
+                td.ArraySize = 1;
+                td.Format = DXGI_FORMAT_R8_UNORM;
+                td.SampleDesc.Count = 1;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                if (FAILED(m_dev->CreateTexture2D(&td, nullptr, &m_occ)) ||
+                    FAILED(m_dev->CreateShaderResourceView(m_occ, nullptr, &m_occSrv))) {
+                    return Fail();
+                }
+                m_occW = w;
+                m_occH = h;
+            }
+            m_ctx->UpdateSubresource(m_occ, 0, nullptr, occMask, static_cast<UINT>(w), 0);
+        }
+
         int dw = dst.right - dst.left;
         int dh = dst.bottom - dst.top;
         float params[12] = {
@@ -513,7 +892,7 @@ public:
             static_cast<float>(dst.left), static_cast<float>(dst.top),
             static_cast<float>(dw) / w, static_cast<float>(dh) / h,
             g_sharpness / 100.0f, static_cast<float>(g_filter == kFilterSmooth ? 1 : (g_filter == kFilterPixel ? 2 : 0)),
-            0.0f, 0.0f,
+            useText ? 1.0f : 0.0f, useOcc ? 1.0f : 0.0f,
         };
         m_ctx->UpdateSubresource(m_cb, 0, nullptr, params, 0, 0);
 
@@ -527,7 +906,8 @@ public:
         m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_ctx->VSSetShader(m_vs, nullptr, 0);
         m_ctx->PSSetShader(m_ps, nullptr, 0);
-        m_ctx->PSSetShaderResources(0, 1, &m_srcSrv);
+        ID3D11ShaderResourceView* srvs[3] = { m_srcSrv, useText ? m_txtSrv : nullptr, useOcc ? m_occSrv : nullptr };
+        m_ctx->PSSetShaderResources(0, 3, srvs);
         ID3D11SamplerState* smps[2] = { m_linear, m_point };
         m_ctx->PSSetSamplers(0, 2, smps);
         m_ctx->PSSetConstantBuffers(0, 1, &m_cb);
@@ -549,7 +929,12 @@ private:
     ID3D11Buffer*             m_cb = nullptr;
     ID3D11Texture2D*          m_src = nullptr;
     ID3D11ShaderResourceView* m_srcSrv = nullptr;
-    int m_bbW = 0, m_bbH = 0, m_srcW = 0, m_srcH = 0;
+    ID3D11Texture2D*          m_txt = nullptr;
+    ID3D11ShaderResourceView* m_txtSrv = nullptr;
+    ID3D11Texture2D*          m_occ = nullptr;
+    ID3D11ShaderResourceView* m_occSrv = nullptr;
+    int m_occW = 0, m_occH = 0;
+    int m_bbW = 0, m_bbH = 0, m_srcW = 0, m_srcH = 0, m_txtW = 0, m_txtH = 0;
     int m_failures = 0;
     std::vector<uint32_t> m_conv;
 
@@ -591,19 +976,25 @@ private:
 
     void Release() {
         if (m_ctx) m_ctx->ClearState();
+        SafeRelease(m_occSrv); SafeRelease(m_occ);
+        SafeRelease(m_txtSrv); SafeRelease(m_txt);
         SafeRelease(m_srcSrv); SafeRelease(m_src);
         SafeRelease(m_cb); SafeRelease(m_point); SafeRelease(m_linear);
         SafeRelease(m_ps); SafeRelease(m_vs); SafeRelease(m_rtv);
         SafeRelease(m_sc); SafeRelease(m_ctx); SafeRelease(m_dev);
-        m_bbW = m_bbH = m_srcW = m_srcH = 0;
+        m_bbW = m_bbH = m_srcW = m_srcH = m_txtW = m_txtH = m_occW = m_occH = 0;
         ok = false;
     }
 };
 
 static GpuPresenter g_gpu;
+static HdTextLayer  g_textLayer;
 
-// GDI fallback: HALFTONE stretch
-static void PresentGdi(const uint8_t* bits, int pitch, int w, int h, const RECT& dst) {
+// GDI path: HALFTONE stretch, HD text blended on the CPU
+static void PresentGdi(const uint8_t* bits, int pitch, int w, int h, const RECT& dst, const HdTextLayer* layer,
+                       const uint8_t* occMask) {
+    int dw = dst.right - dst.left;
+    int dh = dst.bottom - dst.top;
     struct { BITMAPINFOHEADER hdr; DWORD masks[3]; } bi = {};
     bi.hdr.biSize        = sizeof(BITMAPINFOHEADER);
     bi.hdr.biWidth       = pitch / 2;
@@ -614,14 +1005,73 @@ static void PresentGdi(const uint8_t* bits, int pitch, int w, int h, const RECT&
     bi.masks[0] = 0xF800;
     bi.masks[1] = 0x07E0;
     bi.masks[2] = 0x001F;
+    const BITMAPINFO* pbi = reinterpret_cast<const BITMAPINFO*>(&bi);
+
     HDC wdc = ::GetDC(g_hwnd);
     if (!wdc) return;
-    SetStretchBltMode(wdc, HALFTONE);
-    SetBrushOrgEx(wdc, 0, 0, nullptr);
-    StretchDIBits(wdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top, 0, 0, w, h, bits,
-                  reinterpret_cast<const BITMAPINFO*>(&bi), DIB_RGB_COLORS, SRCCOPY);
+    bool text = layer && layer->w == dw && layer->h == dh && !IsRectEmpty(&layer->content);
+    if (!text) {
+        SetStretchBltMode(wdc, HALFTONE);
+        SetBrushOrgEx(wdc, 0, 0, nullptr);
+        StretchDIBits(wdc, dst.left, dst.top, dw, dh, 0, 0, w, h, bits, pbi, DIB_RGB_COLORS, SRCCOPY);
+        ::ReleaseDC(g_hwnd, wdc);
+        return;
+    }
+    static HDC s_dc = nullptr;
+    static HBITMAP s_bmp = nullptr;
+    static uint32_t* s_px = nullptr;
+    static int s_w = 0, s_h = 0;
+    if (!s_dc || s_w != dw || s_h != dh) {
+        if (s_dc) { DeleteDC(s_dc); s_dc = nullptr; }
+        if (s_bmp) { DeleteObject(s_bmp); s_bmp = nullptr; }
+        BITMAPINFO ob = {};
+        ob.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+        ob.bmiHeader.biWidth       = dw;
+        ob.bmiHeader.biHeight      = -dh;
+        ob.bmiHeader.biPlanes      = 1;
+        ob.bmiHeader.biBitCount    = 32;
+        ob.bmiHeader.biCompression = BI_RGB;
+        void* pv = nullptr;
+        s_dc  = CreateCompatibleDC(wdc);
+        s_bmp = CreateDIBSection(wdc, &ob, DIB_RGB_COLORS, &pv, nullptr, 0);
+        if (!s_dc || !s_bmp) {
+            if (s_dc) { DeleteDC(s_dc); s_dc = nullptr; }
+            if (s_bmp) { DeleteObject(s_bmp); s_bmp = nullptr; }
+            s_w = s_h = 0;
+            ::ReleaseDC(g_hwnd, wdc);
+            return;
+        }
+        SelectObject(s_dc, s_bmp);
+        s_px = static_cast<uint32_t*>(pv);
+        s_w = dw;
+        s_h = dh;
+    }
+    SetStretchBltMode(s_dc, HALFTONE);
+    SetBrushOrgEx(s_dc, 0, 0, nullptr);
+    StretchDIBits(s_dc, 0, 0, dw, dh, 0, 0, w, h, bits, pbi, DIB_RGB_COLORS, SRCCOPY);
+    GdiFlush();
+    const RECT& c = layer->content;
+    for (int y = c.top; y < c.bottom; ++y) {
+        const uint32_t* t = layer->rgba.data() + y * dw;
+        uint32_t* o = s_px + y * dw;
+        const uint8_t* occRow = occMask ? occMask + (y * h / dh) * w : nullptr;
+        for (int x = c.left; x < c.right; ++x) {
+            uint32_t tv = t[x];
+            uint32_t a = tv >> 24;
+            if (a == 0 || (occRow && occRow[x * w / dw])) continue;
+            uint32_t ov = o[x], ia = 255 - a;
+            uint32_t r = ((tv >> 16) & 0xFF) + (((ov >> 16) & 0xFF) * ia + 127) / 255;
+            uint32_t g = ((tv >> 8) & 0xFF) + (((ov >> 8) & 0xFF) * ia + 127) / 255;
+            uint32_t b = (tv & 0xFF) + ((ov & 0xFF) * ia + 127) / 255;
+            o[x] = (r << 16) | (g << 8) | b;
+        }
+    }
+    BitBlt(wdc, dst.left, dst.top, dw, dh, s_dc, 0, 0, SRCCOPY);
     ::ReleaseDC(g_hwnd, wdc);
 }
+
+static std::vector<uint16_t> g_workFrame;   // frame copy with recorded low-res text removed
+static std::vector<uint8_t>  g_occMask;     // frame pixels where something covers a recorded string
 
 // ============================================================================
 // IDirectDrawClipper stub
@@ -658,6 +1108,7 @@ class FakeSurface : public IDirectDrawSurface {
     HGDIOBJ       m_oldBmp = nullptr;
     uint8_t*      m_bits = nullptr;
     FakeSurface*  m_backBuffer = nullptr;
+    std::vector<TextRef> m_texts;   // recorded strings on this surface, oldest first
 
     struct BITMAPINFO_565 {
         BITMAPINFOHEADER bmiHeader;
@@ -667,6 +1118,13 @@ class FakeSurface : public IDirectDrawSurface {
 public:
     static std::vector<FakeSurface*>& All() { static std::vector<FakeSurface*> v; return v; }
     static FakeSurface* s_primary;
+
+    static FakeSurface* FromDC(HDC hdc) {
+        for (FakeSurface* s : All()) {
+            if (s->m_hdc == hdc) return s;
+        }
+        return nullptr;
+    }
 
     FakeSurface(int w, int h, bool isPrimary)
         : m_w(w), m_h(h), m_isPrimary(isPrimary) {
@@ -708,6 +1166,67 @@ public:
 
     void AttachBackBuffer(FakeSurface* bb) { m_backBuffer = bb; }
 
+    // ---- HD text records ------------------------------------------------
+    struct PendingText {
+        FakeSurface* surf;
+        std::shared_ptr<TextItem> item;
+    };
+    static PendingText s_pending;
+
+    void* BeginText(HDC hdc, const GloriaTextCmd& cmd) {
+        if (!m_bits) return nullptr;
+        RECT b;
+        if (!ComputeTextBounds(hdc, cmd, &b)) return nullptr;
+        RECT lim = { 0, 0, m_w, m_h };
+        if (!IntersectRect(&b, &b, &lim)) return nullptr;
+        GdiFlush();
+        // Records under the new string whose pixels already changed are gone for good
+        for (size_t i = m_texts.size(); i-- > 0;) {
+            RECT rb = m_texts[i].Bounds();
+            int area = (rb.right - rb.left) * (rb.bottom - rb.top);
+            if (RectsOverlap(rb, b) && CountMismatch(m_bits, m_pitch, rb, m_texts[i].item->after.data()) * 2 > area) {
+                m_texts.erase(m_texts.begin() + static_cast<ptrdiff_t>(i));
+            }
+        }
+        auto it = std::make_shared<TextItem>();
+        it->bounds = b;
+        it->before.resize(static_cast<size_t>(b.right - b.left) * (b.bottom - b.top));
+        CopyRectOut(m_bits, m_pitch, b, it->before.data());
+        it->text.assign(cmd.text, static_cast<size_t>(cmd.len));
+        memset(&it->font, 0, sizeof(it->font));
+        GetObjectW(GetCurrentObject(hdc, OBJ_FONT), sizeof(LOGFONTW), &it->font);
+        it->color   = GetTextColor(hdc);
+        it->bkColor = GetBkColor(hdc);
+        it->bkMode  = GetBkMode(hdc);
+        it->align   = GetTextAlign(hdc);
+        it->cmd     = cmd;
+        it->cmd.text = nullptr;
+        s_pending = { this, it };
+        return &s_pending;
+    }
+
+    void EndText(const std::shared_ptr<TextItem>& it) {
+        GdiFlush();
+        it->after.resize(it->before.size());
+        CopyRectOut(m_bits, m_pitch, it->bounds, it->after.data());
+        // A redraw of identical text changes nothing: keep the earlier record only
+        if (it->after == it->before) return;
+        m_texts.push_back({ it, 0, 0 });
+        CapTexts();
+    }
+
+    void CapTexts() {
+        if (m_texts.size() > kMaxTextsPerSurface) {
+            m_texts.erase(m_texts.begin(), m_texts.begin() + static_cast<ptrdiff_t>(m_texts.size() - kMaxTextsPerSurface));
+        }
+    }
+
+    void RemoveTextsIn(const RECT& r) {
+        m_texts.erase(std::remove_if(m_texts.begin(), m_texts.end(),
+                          [&](const TextRef& t) { RECT b = t.Bounds(); return RectsOverlap(b, r); }),
+                      m_texts.end());
+    }
+
     void PresentToWindow(bool force = false) {
         if (!g_hwnd || !m_hdc || !m_bits) return;
         // Keep the Windows message queue marked responsive during tight Blt/Flip battle/deployment loops
@@ -743,12 +1262,48 @@ public:
         int dh = dst.bottom - dst.top;
         if (cw <= 0 || ch <= 0 || dw <= 0 || dh <= 0) return;
 
+        const uint8_t* bits = m_bits;
+        int pitch = m_pitch;
+        HdTextLayer* layer = nullptr;
+        bool layerChanged = false;
+        const uint8_t* occ = nullptr;
+        if (g_hdText) {
+            GdiFlush();
+            g_workFrame.resize(static_cast<size_t>(m_w) * m_h);
+            uint8_t* work = reinterpret_cast<uint8_t*>(g_workFrame.data());
+            int wp = m_w * 2;
+            for (int y = 0; y < m_h; ++y) memcpy(work + y * wp, m_bits + y * m_pitch, static_cast<size_t>(wp));
+            g_occMask.assign(static_cast<size_t>(m_w) * m_h, 0);
+            // Newest first: a record is valid while most of its "after" pixels are still on screen
+            std::vector<TextRef> valid;
+            RECT lim = { 0, 0, m_w, m_h };
+            for (size_t i = m_texts.size(); i-- > 0;) {
+                const TextRef& tr = m_texts[i];
+                RECT rb = tr.Bounds();
+                int area = (rb.right - rb.left) * (rb.bottom - rb.top);
+                if (RectInside(rb, lim) && CountMismatch(work, wp, rb, tr.item->after.data()) * 2 <= area) {
+                    RestoreText(work, wp, rb, tr.item->after.data(), tr.item->before.data(), g_occMask.data(), m_w, m_h);
+                    valid.push_back(tr);
+                } else {
+                    m_texts.erase(m_texts.begin() + static_cast<ptrdiff_t>(i));
+                }
+            }
+            std::reverse(valid.begin(), valid.end());
+            layerChanged = g_textLayer.Update(valid, dw, dh, static_cast<double>(dw) / m_w);
+            if (g_textLayer.w == dw && g_textLayer.h == dh) layer = &g_textLayer;
+            if (layer && !IsRectEmpty(&layer->content)) {
+                bits = work;
+                pitch = wp;
+                occ = g_occMask.data();
+            }
+        }
+
         if (g_filter != kFilterGdi && !g_gpu.failed) {
             if (!g_gpu.ok) g_gpu.Init(g_hwnd);
-            if (g_gpu.ok && g_gpu.Present(m_bits, m_pitch, m_w, m_h, dst, cw, ch)) return;
+            if (g_gpu.ok && g_gpu.Present(bits, pitch, m_w, m_h, dst, cw, ch, layer, layerChanged, occ)) return;
             if (!g_gpu.failed) return;   // device lost: retry on the next frame
         }
-        PresentGdi(m_bits, m_pitch, m_w, m_h, dst);
+        PresentGdi(bits, pitch, m_w, m_h, dst, layer, occ);
     }
 
     // IUnknown
@@ -772,6 +1327,7 @@ public:
             if (dr.bottom > m_h) dr.bottom = m_h;
             int fw = dr.right - dr.left;
             if (fw <= 0 || dr.bottom <= dr.top) return DD_OK;
+            RemoveTextsIn(dr);
             uint16_t color = static_cast<uint16_t>(lpDDBltFx->dwFillColor & 0xFFFF);
             for (int y = dr.top; y < dr.bottom; ++y) {
                 uint16_t* row = reinterpret_cast<uint16_t*>(m_bits + y * m_pitch) + dr.left;
@@ -807,6 +1363,20 @@ public:
         if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return DD_OK;
 
         bool useKey = ((dwFlags & DDBLT_KEYSRC) != 0) && src->m_hasSrcKey;
+        if (!useKey) {
+            // Opaque blit: records under it are replaced by the ones it carries (1:1 copies only).
+            // Keyed blits leave records alone; present-time validation drops the ones they hit.
+            std::vector<TextRef> carried;
+            if (sw == dw && sh == dh) {
+                for (const TextRef& t : src->m_texts) {
+                    RECT b = t.Bounds();
+                    if (RectInside(b, sr)) carried.push_back({ t.item, t.dx + dr.left - sr.left, t.dy + dr.top - sr.top });
+                }
+            }
+            RemoveTextsIn(dr);
+            m_texts.insert(m_texts.end(), carried.begin(), carried.end());
+            CapTexts();
+        }
         if (!useKey && sw == dw && sh == dh) {
             // memmove + row order handle overlapping self-blits (e.g. scrolling within one surface)
             bool bottomUp = (src == this) && (dr.top > sr.top);
@@ -852,6 +1422,7 @@ public:
     HRESULT STDMETHODCALLTYPE Flip(LPDIRECTDRAWSURFACE, DWORD) override {
         if (m_backBuffer && m_backBuffer->m_bits && m_bits) {
             memcpy(m_bits, m_backBuffer->m_bits, static_cast<size_t>(m_pitch) * m_h);
+            m_texts = m_backBuffer->m_texts;
         }
         if (m_isPrimary) PresentToWindow();
         return DD_OK;
@@ -945,9 +1516,26 @@ public:
 };
 
 FakeSurface* FakeSurface::s_primary = nullptr;
+FakeSurface::PendingText FakeSurface::s_pending;
 
 static void FlushPendingPresent() {
     if (g_presentPending && FakeSurface::s_primary) FakeSurface::s_primary->PresentToWindow(true);
+}
+
+// Exported for version.dll's text hooks (see gloria_hdtext.h)
+extern "C" __declspec(dllexport) void* WINAPI Gloria_TextBegin(HDC hdc, const GloriaTextCmd* cmd) {
+    LoadVideoConfig();
+    if (!g_hdText || !hdc || !cmd || !cmd->text || cmd->len <= 0) return nullptr;
+    FakeSurface* s = FakeSurface::FromDC(hdc);
+    return s ? s->BeginText(hdc, *cmd) : nullptr;
+}
+
+extern "C" __declspec(dllexport) void WINAPI Gloria_TextEnd(void* token) {
+    if (!token) return;
+    auto* p = static_cast<FakeSurface::PendingText*>(token);
+    if (p->surf && p->item) p->surf->EndText(p->item);
+    p->surf = nullptr;
+    p->item.reset();
 }
 
 // ============================================================================
