@@ -363,6 +363,10 @@ struct TextRef {
     std::shared_ptr<const TextItem> item;
     int dx;
     int dy;
+    bool     keyed = false;   // reached this surface through a colour-keyed blit:
+    uint16_t keyLo = 0;       // "after" pixels in [keyLo, keyHi] were not copied
+    uint16_t keyHi = 0;
+    bool Transparent(uint16_t v) const { return keyed && v >= keyLo && v <= keyHi; }
     RECT Bounds() const { RECT r = item->bounds; OffsetRect(&r, dx, dy); return r; }
     // Same string at the same place (possibly a fresh record of an identical redraw)
     bool Same(const TextRef& o) const {
@@ -405,17 +409,22 @@ static RECT PointerArea() {
     return { g_cursorGame.x - 4, g_cursorGame.y - 4, g_cursorGame.x + 40, g_cursorGame.y + 48 };
 }
 
-// A recorded string is still on screen only when every pixel it covers is exactly as it was
-// right after drawing, the pointer area excepted. Anything else (fades, overlapping
-// windows, partial redraws) falls back to the original low-res pixels.
-static bool TextIntact(const uint8_t* bits, int pitch, const RECT& r, const uint16_t* data) {
+// Only the string's own pixels (those drawing it changed) are checked: a string is still
+// on screen while each of them equals its "after" value, the pointer area excepted.
+// Background changes around the glyphs do not matter; fades and overlapping windows
+// change the glyphs themselves and drop the record (the low-res text is shown).
+static bool TextIntact(const uint8_t* bits, int pitch, const TextRef& t) {
+    const TextItem& it = *t.item;
+    RECT r = t.Bounds();
     RECT p = PointerArea();
     int w = r.right - r.left;
-    for (int y = r.top; y < r.bottom; ++y, data += w) {
+    const uint16_t* after = it.after.data();
+    const uint16_t* before = it.before.data();
+    for (int y = r.top; y < r.bottom; ++y, after += w, before += w) {
         const uint16_t* row = reinterpret_cast<const uint16_t*>(bits + y * pitch) + r.left;
         bool rowInPtr = y >= p.top && y < p.bottom;
         for (int x = 0; x < w; ++x) {
-            if (row[x] == data[x]) continue;
+            if (after[x] == before[x] || row[x] == after[x] || t.Transparent(after[x])) continue;
             int cx = r.left + x;
             if (rowInPtr && cx >= p.left && cx < p.right) continue;
             return false;
@@ -424,16 +433,25 @@ static bool TextIntact(const uint8_t* bits, int pitch, const RECT& r, const uint
     return true;
 }
 
-// Puts "before" back where the frame still shows "after"; other pixels (the pointer drawn
-// over the string) stay and are marked in occ (dilated by one pixel) so the
-// HD string is not drawn over them.
-static void RestoreText(uint8_t* bits, int pitch, const RECT& r, const uint16_t* after, const uint16_t* before,
-                        uint8_t* occ, int ow, int oh) {
+// Removes the low-res glyphs: puts "before" back on the string's own pixels where the frame
+// still shows "after"; glyph pixels under the pointer stay and are marked in occ (dilated by
+// one pixel) so the HD string is not drawn over the pointer. Strings that came through a
+// colour-keyed blit keep their low-res glyphs ("before" is the source surface, not what is
+// behind them here); the HD string is drawn over them.
+static void RestoreText(uint8_t* bits, int pitch, const TextRef& t, uint8_t* occ, int ow, int oh) {
+    const TextItem& it = *t.item;
+    RECT r = t.Bounds();
     int w = r.right - r.left;
+    const uint16_t* after = it.after.data();
+    const uint16_t* before = it.before.data();
     for (int y = r.top; y < r.bottom; ++y, after += w, before += w) {
         uint16_t* row = reinterpret_cast<uint16_t*>(bits + y * pitch) + r.left;
         for (int x = 0; x < w; ++x) {
-            if (row[x] == after[x]) { row[x] = before[x]; continue; }
+            if (after[x] == before[x] || t.Transparent(after[x])) continue;
+            if (row[x] == after[x]) {
+                if (!t.keyed) row[x] = before[x];
+                continue;
+            }
             int cx = r.left + x;
             for (int yy = (std::max)(0, y - 1); yy <= (std::min)(oh - 1, y + 1); ++yy) {
                 for (int xx = (std::max)(0, cx - 1); xx <= (std::min)(ow - 1, cx + 1); ++xx) occ[yy * ow + xx] = 255;
@@ -1247,7 +1265,7 @@ public:
         // Records under the new string whose pixels already changed are gone for good
         for (size_t i = m_texts.size(); i-- > 0;) {
             RECT rb = m_texts[i].Bounds();
-            if (RectsOverlap(rb, b) && !TextIntact(m_bits, m_pitch, rb, m_texts[i].item->after.data())) {
+            if (RectsOverlap(rb, b) && !TextIntact(m_bits, m_pitch, m_texts[i])) {
                 m_texts.erase(m_texts.begin() + static_cast<ptrdiff_t>(i));
             }
         }
@@ -1275,7 +1293,11 @@ public:
         CopyRectOut(m_bits, m_pitch, it->bounds, it->after.data());
         // A redraw of identical text changes nothing: keep the earlier record only
         if (it->after == it->before) return;
-        m_texts.push_back({ it, 0, 0 });
+        TextRef nr = { it, 0, 0 };
+        m_texts.erase(std::remove_if(m_texts.begin(), m_texts.end(),
+                          [&](const TextRef& t) { return t.Same(nr); }),
+                      m_texts.end());
+        m_texts.push_back(nr);
         CapTexts();
     }
 
@@ -1344,8 +1366,8 @@ public:
             for (size_t i = m_texts.size(); i-- > 0;) {
                 const TextRef& tr = m_texts[i];
                 RECT rb = tr.Bounds();
-                if (RectInside(rb, lim) && TextIntact(work, wp, rb, tr.item->after.data())) {
-                    RestoreText(work, wp, rb, tr.item->after.data(), tr.item->before.data(), g_occMask.data(), m_w, m_h);
+                if (RectInside(rb, lim) && TextIntact(work, wp, tr)) {
+                    RestoreText(work, wp, tr, g_occMask.data(), m_w, m_h);
                     valid.push_back(tr);
                 } else {
                     m_texts.erase(m_texts.begin() + static_cast<ptrdiff_t>(i));
@@ -1426,18 +1448,33 @@ public:
         if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return DD_OK;
 
         bool useKey = ((dwFlags & DDBLT_KEYSRC) != 0) && src->m_hasSrcKey;
-        if (!useKey) {
-            // Opaque blit: records under it are replaced by the ones it carries (1:1 copies only).
-            // Keyed blits leave records alone; present-time validation drops the ones they hit.
+        {
+            // Records travel with 1:1 copies. An opaque blit also replaces the records under it;
+            // a keyed blit leaves them (validation drops the ones whose glyphs it covered).
             std::vector<TextRef> carried;
             if (sw == dw && sh == dh) {
                 for (const TextRef& t : src->m_texts) {
                     RECT b = t.Bounds();
-                    if (RectInside(b, sr)) carried.push_back({ t.item, t.dx + dr.left - sr.left, t.dy + dr.top - sr.top });
+                    if (!RectInside(b, sr)) continue;
+                    TextRef c = t;
+                    c.dx += dr.left - sr.left;
+                    c.dy += dr.top - sr.top;
+                    if (useKey && !c.keyed) {
+                        c.keyed = true;
+                        c.keyLo = src->m_srcKeyLow;
+                        c.keyHi = src->m_srcKeyHigh;
+                    }
+                    carried.push_back(c);
                 }
             }
-            RemoveTextsIn(dr);
-            m_texts.insert(m_texts.end(), carried.begin(), carried.end());
+            if (!useKey) RemoveTextsIn(dr);
+            for (const TextRef& c : carried) {
+                // the same string blitted to the same place again replaces the older copy
+                m_texts.erase(std::remove_if(m_texts.begin(), m_texts.end(),
+                                  [&](const TextRef& t) { return t.Same(c); }),
+                              m_texts.end());
+                m_texts.push_back(c);
+            }
             CapTexts();
         }
         if (!useKey && sw == dw && sh == dh) {
