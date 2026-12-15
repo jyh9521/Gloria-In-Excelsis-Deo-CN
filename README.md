@@ -17,7 +17,7 @@
 
 - **现代 Windows 10/11 原生兼容**：自研轻量级 16 位 RGB565 `ddraw.dll`（见 [src/gloria_ddraw/ddraw_wrapper.cpp](src/gloria_ddraw/ddraw_wrapper.cpp)），无需第三方 `cnc-ddraw`，支持自由拖拽缩放、最大化、`Alt+Enter` 无边框全屏及 4:3 等比鼠标坐标映射；画面经 Direct3D 11 着色器锐化放大（不支持时自动退回 GDI），游戏文字按窗口实际分辨率重绘为高清文字，并支持高 DPI 缩放；已修复切窗口/按 `Alt` 自动退出的原版逻辑，并跳过无法在现代系统解码的 1994 Indeo 3.2 开场 AVI。
 - **免 CD + 本地 BGM**：通过透明代理 `version.dll`（见 [src/gloria_hook/version_proxy.cpp](src/gloria_hook/version_proxy.cpp)）绕过 CD2 检测与 Delphi `TMediaPlayer` 的 `No MCI device open` 异常，并将 `PlayBGM` 重定向至本地 `music\track02.wav`~`track24.wav` 循环播放。
-- **操作改进**：属性/角色界面可用 `Esc` 返回；点击人物身体任意位置即可交互；键盘操作时自动隐藏指针。
+- **操作改进**：属性/角色界面可用 `Esc` 返回；按人物轮廓精确点击交互（点中身体任意位置即可，点人物脚下或旁边的地面不会触发对话）；键盘操作时自动隐藏指针。
 - **画面设置**：补丁会在游戏目录安装 [`gloria_video.ini`](src/gloria_ddraw/gloria_video.ini)（中文注释），可选放大方式（`sharp` 锐化 / `smooth` 平滑 / `pixel` 清晰像素 / `gdi` 不用显卡）、锐化强度和高清文字开关；重装补丁不会覆盖已改过的设置，卸载时删除。
 - **免转区简体中文渲染**：关闭原版韩文专用点阵字库，Hook Win32 GDI 文本测量与绘制 API，按 96 DPI 归一化宋体字号并将 GBK/UI 词典直接转为 UTF-16 绘制；同时 Hook `SMSound.dll!mmioOpenA` 解决非韩文系统下韩文语音文件名加载问题。
 

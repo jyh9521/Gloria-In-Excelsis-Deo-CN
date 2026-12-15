@@ -1014,10 +1014,99 @@ static SHORT WINAPI Hook_GetAsyncKeyState(int vKey) {
 // ----------------------------------------------------------------------------
 // Field clicks: the engine maps the cursor to the floor tile under it
 // (0x0047EDC4 PixelToTile at 0x004AC47E) and only reacts to characters standing
-// on that exact tile. When the tile is empty, look further down the screen: a
-// character drawn over the cursor stands on a tile below it. The first occupied
-// tile (map layer 2, the character layer) within one sprite height is used.
+// on that tile (plus a few tiles below it). Clicks are resolved against the
+// character sprites drawn in the last frame instead: a click on any opaque pixel
+// of a character selects that character's tile; a click that misses every
+// character never starts a conversation, even on the floor at its feet.
 // ----------------------------------------------------------------------------
+struct CharDraw {
+    const BYTE* chr;
+    const WORD* data;     // sprite {w, h, pixels}
+    int x0, y0;           // map coordinates of the sprite's top-left pixel
+    DWORD tick, seq;
+};
+static const int kMaxCharDraws = 96;
+static CharDraw g_charDraws[kMaxCharDraws];
+static int   g_charDrawCount = 0;
+static DWORD g_charDrawSeq   = 0;
+static DWORD g_charDrawTick  = 0;
+static volatile bool g_clickNoChar = false;   // last field click missed every character
+
+static int CharFrameIndex(const BYTE* chr) {
+    int r;
+    __asm {
+        mov eax, chr
+        mov ecx, 0x00480340
+        call ecx
+        mov r, eax
+    }
+    return r & 0xFFFF;
+}
+
+// Mirrors the body sprite placement of 0x004804C0 (eax = character, edx = &point)
+static void __stdcall RecordCharDraw(const BYTE* chr, const int* pt) {
+    if (!chr || !pt) return;
+    const BYTE* g = *reinterpret_cast<const BYTE* const*>(0x00551610);
+    if (!g) return;
+    int idx = CharFrameIndex(chr);
+    const BYTE* spr = *reinterpret_cast<const BYTE* const*>(g + 0x9F4 + idx * 4);
+    if (!spr) return;
+    const WORD* data = *reinterpret_cast<const WORD* const*>(spr + 0xC);
+    if (!data || data[0] == 0 || data[1] == 0) return;
+    int w = *reinterpret_cast<const WORD*>(spr + 4);
+    int h = *reinterpret_cast<const WORD*>(spr + 6);
+    DWORD now = GetTickCount();
+    CharDraw* d = nullptr;
+    for (int i = 0; i < g_charDrawCount; ++i) {
+        if (g_charDraws[i].chr == chr) { d = &g_charDraws[i]; break; }
+    }
+    if (!d) {
+        if (g_charDrawCount < kMaxCharDraws) {
+            d = &g_charDraws[g_charDrawCount++];
+        } else {
+            d = &g_charDraws[0];
+            for (int i = 1; i < kMaxCharDraws; ++i) {
+                if (g_charDraws[i].tick < d->tick) d = &g_charDraws[i];
+            }
+        }
+    }
+    d->chr  = chr;
+    d->data = data;
+    d->x0   = pt[0] + *reinterpret_cast<const int*>(chr + 0x1C) - w / 2;
+    d->y0   = pt[1] + *reinterpret_cast<const int*>(chr + 0x20) - h -
+              *reinterpret_cast<const int*>(chr + 0x24);
+    d->tick = now;
+    d->seq  = ++g_charDrawSeq;
+    g_charDrawTick = now;
+}
+
+// Field render loop: call 0x004804C0 (draw character)
+static __declspec(naked) void Trampoline_DrawCharacter() {
+    __asm {
+        pushad
+        push edx
+        push eax
+        call RecordCharDraw
+        popad
+        push 0x004804C0
+        ret
+    }
+}
+
+static bool SpriteOpaqueNear(const CharDraw& d, int wx, int wy, WORD key) {
+    int w = d.data[0], h = d.data[1];
+    const WORD* pix = d.data + 2;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            int lx = wx + dx - d.x0, ly = wy + dy - d.y0;
+            if (lx < 0 || ly < 0 || lx >= w || ly >= h) continue;
+            WORD p = pix[ly * w + lx];
+            if (p != key && p != 0) return true;
+        }
+    }
+    return false;
+}
+
 static int MapCharLayer(const BYTE* map, int tx, int ty) {
     int w = *reinterpret_cast<const int*>(map + 0x174);
     int h = *reinterpret_cast<const int*>(map + 0x178);
@@ -1039,21 +1128,50 @@ static void PixelToTile(const BYTE* map, const int* pt, int* out) {
 
 static void __stdcall FieldPickTile(BYTE* const* pObj, const BYTE* map, const int* worldPt, int* outTile) {
     PixelToTile(map, worldPt, outTile);
+    g_clickNoChar = false;
     if (!map || !pObj || !*pObj) return;
-    if (MapCharLayer(map, outTile[0], outTile[1]) != 0) return;
+    DWORD now = GetTickCount();
+    if (g_charDrawCount == 0 || now - g_charDrawTick > 300) return;   // no field frame: engine default
+
     const BYTE* obj = *pObj;
     int idx = *reinterpret_cast<const int*>(obj + 0x1F8);
     const BYTE* player = (idx >= 0 && idx < 16)
         ? *reinterpret_cast<const BYTE* const*>(obj + 0x242C + idx * 4) : nullptr;
-    for (int dy = 8; dy <= 72; dy += 8) {
-        int p[2] = { worldPt[0], worldPt[1] + dy };
+    const BYTE* form = **reinterpret_cast<const BYTE* const* const*>(0x00541ADC);
+    WORD key = form ? *reinterpret_cast<const WORD*>(form + 0x2E6) : 0;
+
+    // Topmost character (latest draw of the last frame) with an opaque pixel under the cursor
+    const CharDraw* best = nullptr;
+    for (int i = 0; i < g_charDrawCount; ++i) {
+        const CharDraw& d = g_charDraws[i];
+        if (g_charDrawTick - d.tick > 150 || d.chr == player) continue;
+        if (best && d.seq < best->seq) continue;
+        if (SpriteOpaqueNear(d, worldPt[0], worldPt[1], key)) best = &d;
+    }
+    if (best) {
+        int tx = *reinterpret_cast<const int*>(best->chr + 0x14);
+        int ty = *reinterpret_cast<const int*>(best->chr + 0x18);
+        if (MapCharLayer(map, tx, ty) != 0) {
+            outTile[0] = tx;
+            outTile[1] = ty;
+            return;
+        }
+    }
+
+    // Missed every character: plain floor click
+    g_clickNoChar = true;
+    int c = MapCharLayer(map, outTile[0], outTile[1]);
+    bool own = player && outTile[0] == *reinterpret_cast<const int*>(player + 0x14) &&
+                         outTile[1] == *reinterpret_cast<const int*>(player + 0x18);
+    if (c == 0 || own) return;
+    // The floor under the cursor belongs to a character's tile: use the nearest free tile
+    static const int off[][2] = { {0,12},{-16,0},{16,0},{0,-12},{-16,12},{16,12},{-16,-12},{16,-12},
+                                  {0,24},{-32,0},{32,0},{0,-24} };
+    for (const auto& o : off) {
+        int p[2] = { worldPt[0] + o[0], worldPt[1] + o[1] };
         int t[2];
         PixelToTile(map, p, t);
-        if (player && t[0] == *reinterpret_cast<const int*>(player + 0x14) &&
-                      t[1] == *reinterpret_cast<const int*>(player + 0x18)) {
-            continue;
-        }
-        if (MapCharLayer(map, t[0], t[1]) != 0) {
+        if (MapCharLayer(map, t[0], t[1]) == 0) {
             outTile[0] = t[0];
             outTile[1] = t[1];
             return;
@@ -1071,6 +1189,41 @@ static __declspec(naked) void Trampoline_FieldPickTile() {
         push ebx
         call FieldPickTile
         popad
+        ret
+    }
+}
+
+// 0x004AC618: call 0x0047CEF8. Nonzero skips the engine's "snap to a character
+// standing just below the clicked tile"; skipped when the click missed every character.
+static __declspec(naked) void Trampoline_ClickSnapGate() {
+    __asm {
+        cmp byte ptr g_clickNoChar, 0
+        je orig_gate
+        mov al, 1
+        ret
+    orig_gate:
+        push 0x0047CEF8
+        ret
+    }
+}
+
+// 0x004ADA05: call 0x0047D144 (layer 2 at the player's next step). A single click
+// that missed every character does not walk into (and talk to) an adjacent character.
+static __declspec(naked) void Trampoline_StepBumpGate() {
+    __asm {
+        push dword ptr [esp + 4]
+        call step_orig
+        test ax, ax
+        jz step_done
+        cmp byte ptr g_clickNoChar, 0
+        je step_done
+        add esp, 8
+        push 0x004ADBE3
+        ret
+    step_done:
+        ret 4
+    step_orig:
+        push 0x0047D144
         ret
     }
 }
@@ -1341,6 +1494,28 @@ static bool ApplyVerifiedPatches() {
     DWORD relPick = reinterpret_cast<DWORD>(&Trampoline_FieldPickTile) - (0x004AC47E + 5);
     memcpy(rep_pick + 1, &relPick, 4);
 
+    // Record character sprites drawn by the field render loop (0x004804C0 call sites)
+    static const DWORD drawCharSites[] = { 0x0048D8E2, 0x0048DA34, 0x0048E233, 0x0048E385, 0x0048E46F };
+    BYTE exp_drawch[5][5], rep_drawch[5][5];
+    for (int i = 0; i < 5; ++i) {
+        DWORD a = drawCharSites[i];
+        DWORD relOrig = 0x004804C0 - (a + 5);
+        DWORD relNew  = reinterpret_cast<DWORD>(&Trampoline_DrawCharacter) - (a + 5);
+        exp_drawch[i][0] = rep_drawch[i][0] = 0xE8;
+        memcpy(exp_drawch[i] + 1, &relOrig, 4);
+        memcpy(rep_drawch[i] + 1, &relNew, 4);
+    }
+
+    static const BYTE exp_snap[] = { 0xE8, 0xDB, 0x08, 0xFD, 0xFF }; // 0x004AC618: call 0x0047CEF8
+    BYTE rep_snap[5] = { 0xE8, 0, 0, 0, 0 };
+    DWORD relSnap = reinterpret_cast<DWORD>(&Trampoline_ClickSnapGate) - (0x004AC618 + 5);
+    memcpy(rep_snap + 1, &relSnap, 4);
+
+    static const BYTE exp_bump[] = { 0xE8, 0x3A, 0xF7, 0xFC, 0xFF }; // 0x004ADA05: call 0x0047D144
+    BYTE rep_bump[5] = { 0xE8, 0, 0, 0, 0 };
+    DWORD relBump = reinterpret_cast<DWORD>(&Trampoline_StepBumpGate) - (0x004ADA05 + 5);
+    memcpy(rep_bump + 1, &relBump, 4);
+
     // Center-align all TMenu items (0x005030F7: call 0x00502B78)
     static const BYTE exp_menuc[] = { 0xE8, 0x7C, 0xFA, 0xFF, 0xFF };
     BYTE rep_menuc[5] = { 0xE8, 0, 0, 0, 0 };
@@ -1369,6 +1544,13 @@ static bool ApplyVerifiedPatches() {
         { "UX_HidePointerSpriteEx",  0x0050B358, sizeof(exp_spriteex), exp_spriteex, rep_spriteex },
         { "UX_EscClosesStatus",      0x0047075D, sizeof(exp_menuloop), exp_menuloop, rep_menuloop },
         { "UX_ClickCharacterBody",   0x004AC47E, sizeof(exp_pick),     exp_pick,     rep_pick     },
+        { "UX_ClickNoSnapOnMiss",    0x004AC618, sizeof(exp_snap),     exp_snap,     rep_snap     },
+        { "UX_ClickNoBumpOnMiss",    0x004ADA05, sizeof(exp_bump),     exp_bump,     rep_bump     },
+        { "UX_TrackCharSprite1",     0x0048D8E2, 5, exp_drawch[0], rep_drawch[0] },
+        { "UX_TrackCharSprite2",     0x0048DA34, 5, exp_drawch[1], rep_drawch[1] },
+        { "UX_TrackCharSprite3",     0x0048E233, 5, exp_drawch[2], rep_drawch[2] },
+        { "UX_TrackCharSprite4",     0x0048E385, 5, exp_drawch[3], rep_drawch[3] },
+        { "UX_TrackCharSprite5",     0x0048E46F, 5, exp_drawch[4], rep_drawch[4] },
     };
 
     for (const auto& p : patches) {
