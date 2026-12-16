@@ -7,7 +7,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include "../gloria_ddraw/gloria_hdtext.h"
 
 #pragma comment(lib, "winmm.lib")
 
@@ -730,28 +729,6 @@ static std::wstring NormalizeMenuLabel(const std::wstring& s) {
     return out;
 }
 
-// HD text: ddraw.dll records strings drawn onto its surfaces and redraws them at window resolution
-static void* HdTextBegin(HDC hdc, const GloriaTextCmd& cmd) {
-    static PFN_GloriaTextBegin s_begin = nullptr;
-    static bool s_tried = false;
-    if (!s_tried) {
-        s_tried = true;
-        HMODULE hDd = GetModuleHandleA("ddraw.dll");
-        if (hDd) s_begin = reinterpret_cast<PFN_GloriaTextBegin>(GetProcAddress(hDd, "Gloria_TextBegin"));
-    }
-    return s_begin ? s_begin(hdc, &cmd) : nullptr;
-}
-
-static void HdTextEnd(void* token) {
-    static PFN_GloriaTextEnd s_end = nullptr;
-    if (!token) return;
-    if (!s_end) {
-        HMODULE hDd = GetModuleHandleA("ddraw.dll");
-        if (hDd) s_end = reinterpret_cast<PFN_GloriaTextEnd>(GetProcAddress(hDd, "Gloria_TextEnd"));
-    }
-    if (s_end) s_end(token);
-}
-
 static BOOL WINAPI Hook_ExtTextOutA(
     HDC hdc, int x, int y, UINT options, const RECT* lprect,
     LPCSTR lpString, UINT c, const INT* lpDx) {
@@ -777,9 +754,6 @@ static BOOL WINAPI Hook_ExtTextOutA(
         if (lum <= 48) return TRUE;
     }
 
-    GloriaTextCmd cmd = { kGloriaExtTextOut, x, y, options & ~ETO_PDY, lprect ? *lprect : RECT{},
-                          lprect != nullptr, w.data(), static_cast<int>(w.size()), lum > 48 };
-    void* hdTok = HdTextBegin(hdc, cmd);
     // 8-way 1px black outline for all non-dark text (readable even on pure white backgrounds!)
     if (lum > 48) {
         int oldBk = SetBkMode(hdc, TRANSPARENT);
@@ -797,9 +771,7 @@ static BOOL WINAPI Hook_ExtTextOutA(
     }
     // lpDx holds one advance per ANSI *byte*; it does not match the UTF-16 (possibly translated) text.
     (void)lpDx;
-    BOOL ok = ExtTextOutW(hdc, x, y, options & ~ETO_PDY, lprect, w.data(), static_cast<UINT>(w.size()), nullptr);
-    HdTextEnd(hdTok);
-    return ok;
+    return ExtTextOutW(hdc, x, y, options & ~ETO_PDY, lprect, w.data(), static_cast<UINT>(w.size()), nullptr);
 }
 
 static BOOL WINAPI Hook_GetTextExtentPoint32A(HDC hdc, LPCSTR lpString, int c, LPSIZE psizl) {
@@ -826,12 +798,9 @@ static int WINAPI Hook_DrawTextA(HDC hdc, LPCSTR lpchText, int cchText, LPRECT l
     if (w.empty()) {
         return DrawTextA(hdc, lpchText, cchText, lprc, format);
     }
-    void* hdTok = nullptr;
     if (lprc && (format & DT_CALCRECT) == 0) {
         COLORREF origCol = GetTextColor(hdc);
         int lum = static_cast<int>(GetRValue(origCol)) + static_cast<int>(GetGValue(origCol)) + static_cast<int>(GetBValue(origCol));
-        GloriaTextCmd cmd = { kGloriaDrawText, 0, 0, format, *lprc, TRUE, w.data(), static_cast<int>(w.size()), lum > 48 };
-        hdTok = HdTextBegin(hdc, cmd);
         if (lum > 48) {
             int oldBk = SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, RGB(0, 0, 0));
@@ -848,9 +817,7 @@ static int WINAPI Hook_DrawTextA(HDC hdc, LPCSTR lpchText, int cchText, LPRECT l
             SetBkMode(hdc, oldBk);
         }
     }
-    int ret = DrawTextW(hdc, w.data(), static_cast<int>(w.size()), lprc, format);
-    HdTextEnd(hdTok);
-    return ret;
+    return DrawTextW(hdc, w.data(), static_cast<int>(w.size()), lprc, format);
 }
 
 static int WINAPI Hook_MessageBoxA(HWND hWnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType) {
@@ -1154,8 +1121,10 @@ static void __stdcall FieldPickTile(BYTE* const* pObj, const BYTE* map, const in
         if (MapCharLayer(map, tx, ty) != 0) {
             outTile[0] = tx;
             outTile[1] = ty;
-            return;
         }
+        // A walking character can be between tiles (layer 2 not yet on its tile):
+        // still a hit, so the engine's own snap handles it instead of a floor click.
+        return;
     }
 
     // Missed every character: plain floor click
@@ -1193,13 +1162,74 @@ static __declspec(naked) void Trampoline_FieldPickTile() {
     }
 }
 
-// 0x004AC618: call 0x0047CEF8. Nonzero skips the engine's "snap to a character
-// standing just below the clicked tile"; skipped when the click missed every character.
+// Map cell value of a layer (0x0047D144: eax = map, dl = layer, ecx = x, [esp] = y)
+static int MapLayer(const BYTE* map, int layer, int tx, int ty) {
+    int r;
+    __asm {
+        push ty
+        mov eax, map
+        mov edx, layer
+        mov ecx, tx
+        mov esi, 0x0047D144
+        call esi
+        movsx eax, ax
+        mov r, eax
+    }
+    return r;
+}
+
+// 0x0047D978: layer-0 value is a building/object tile with a hover description
+static bool IsObjectTile(int v) {
+    bool r;
+    __asm {
+        mov edx, v
+        mov esi, 0x0047D978
+        call esi
+        mov r, al
+    }
+    return r;
+}
+
+// The engine's per-frame snap (0x004AC625..0x004AC889) moves the cursor tile onto a
+// character or a building tile just below it, which is what makes hovering the upper
+// part of a building show its description. After a character miss only the
+// building part is kept, so hovering a building still works and the floor next to
+// a character still never selects it.
+static void __stdcall SnapToObjectTile(int* tile) {
+    const BYTE* g = *reinterpret_cast<const BYTE* const*>(0x00551610);
+    const BYTE* st = *reinterpret_cast<const BYTE* const*>(0x005419EC);
+    if (!g || !tile || (st && (st[2] & 4))) return;
+    const BYTE* map = *reinterpret_cast<const BYTE* const*>(g + 0x9D8);
+    if (!map) return;
+    int x = tile[0], y = tile[1];
+    if (MapLayer(map, 2, x, y) != 0 || IsObjectTile(MapLayer(map, 0, x, y))) return;
+    static const int off[][2] = { {-1,0}, {0,1}, {-1,2}, {-2,1}, {-1,1}, {-2,2} };
+    for (const auto& o : off) {
+        if (IsObjectTile(MapLayer(map, 0, x + o[0], y + o[1]))) {
+            tile[0] = x + o[0];
+            tile[1] = y + o[1];
+            return;
+        }
+    }
+}
+
+// 0x004AC618: call 0x0047CEF8 (nonzero skips the snap). After a character miss the
+// original snap is skipped and only the building part of it runs.
 static __declspec(naked) void Trampoline_ClickSnapGate() {
     __asm {
         cmp byte ptr g_clickNoChar, 0
         je orig_gate
+        mov eax, 0x0047CEF8
+        call eax
+        test al, al
+        jnz gate_done
+        pushad
+        lea eax, [ebp - 0x20]
+        push eax
+        call SnapToObjectTile
+        popad
         mov al, 1
+    gate_done:
         ret
     orig_gate:
         push 0x0047CEF8
