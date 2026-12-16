@@ -1,5 +1,8 @@
 ﻿param(
-    [string]$GameDir = "C:\Program Files (x86)\hergloria"
+    [string]$GameDir = "C:\Program Files (x86)\hergloria",
+    [switch]$SkipHashCheck,
+    # -Release: build a package for public distribution (never bundles the copyrighted CD3 BGM)
+    [switch]$Release
 )
 $ErrorActionPreference = "Stop"
 [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance)
@@ -16,11 +19,99 @@ $transDir  = Join-Path $repoRoot "work\translated"
 $localeDir = Join-Path $repoRoot "locales\zh-CN"
 $outDir    = Join-Path $repoRoot "build\full_patch"
 $outData   = Join-Path $outDir "data"
+
+# ----------------------------------------------------------------------------
+# Preflight: original game files, compiled DLLs, translation sources
+# ----------------------------------------------------------------------------
+# Pristine original files (scripts/images) come from work\orig_game, extracted from the CD2 image.
+# Never read them from an installed game folder: a patched install or a polluted backup_orig_* would
+# feed translated files back into the build.
+$origGameDir = Join-Path $repoRoot "work\orig_game"
+$cd2Image = Join-Path $repoRoot "Original Game Files\Gloria In Excelsis Deo CD2.mdf"
+if (-not (Test-Path (Join-Path $origGameDir "data")) -and (Test-Path $cd2Image)) {
+    & (Join-Path $repoRoot "tools\extract_orig_game.ps1") -CdImage $cd2Image -OutDir $origGameDir
+}
+# The game ships as v4.0.0 on CD, but the runtime patch targets v4.0.3 (official 4.0.1-4.0.2a fixes plus
+# the community 4.0.3 script/engine fixes, see patch\history.txt). Put that patch in <repo>\patch
+# (hergloria.exe, Gogma.dat, data\*): it is overlaid on the CD files and shipped with the package.
+$upstreamDir = Join-Path $repoRoot "patch"
+if (-not (Test-Path (Join-Path $upstreamDir "hergloria.exe"))) {
+    throw "patch\hergloria.exe (v4.0.3) not found. Copy the 4.0.3 patch (hergloria.exe, Gogma.dat, data\) into '$upstreamDir'."
+}
+if (-not (Test-Path (Join-Path $origGameDir "data"))) {
+    throw "work\orig_game not found. Put the CD2 image in 'Original Game Files' or run tools\extract_orig_game.ps1."
+}
+$exePath = Join-Path $upstreamDir "hergloria.exe"
+if (-not $SkipHashCheck) {
+    $manifest = Get-Content (Join-Path $repoRoot "manifest\inputs.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    $expected = ($manifest.inputs | Where-Object { $_.role -eq "patched_exe" }).sha256
+    $actual = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        throw "patch\hergloria.exe SHA-256 mismatch (got $actual, expected $expected). The runtime patch only supports the Korean v4.0.3 build; use -SkipHashCheck to build anyway."
+    }
+}
+foreach ($dll in @("build\gloria_hook\version.dll", "build\gloria_ddraw\ddraw.dll")) {
+    if (-not (Test-Path (Join-Path $repoRoot $dll))) {
+        throw "$dll not found. Run src\gloria_hook\build.ps1 and src\gloria_ddraw\build.ps1 first."
+    }
+}
+# Base = CD v4.0.0 data overlaid with the 4.0.3 patch; everything below translates/ships from it.
+# $pristineDataDir (pure CD data) only decides which shipped files are new to an original install.
+$pristineDataDir = Join-Path $origGameDir "data"
+$GameDir = Join-Path $repoRoot "work\base_403"
+$origDataDir = Join-Path $GameDir "data"
+if (Test-Path $GameDir) { Remove-Item $GameDir -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $origDataDir | Out-Null
+Copy-Item (Join-Path $pristineDataDir "*.sm") $origDataDir -Force
+Copy-Item (Join-Path $upstreamDir "data\*") $origDataDir -Force
+$upstreamData = @(Get-ChildItem (Join-Path $upstreamDir "data") -File | ForEach-Object { $_.Name })
+Write-Host "[OK] Base data: CD v4.0.0 + $($upstreamData.Count) files from patch\ (v4.0.3)"
+
+$hasWork = (Test-Path $chunkDir) -and (Test-Path $transDir)
+if (-not $hasWork) {
+    Write-Warning "work\chunks / work\translated not found: building from the committed catalogs in locales\zh-CN only."
+}
+
+# Start from a clean output folder so stale files from older builds never ship
+if (Test-Path $outDir) {
+    try { Remove-Item $outDir -Recurse -Force -ErrorAction Stop }
+    catch {
+        throw "Cannot clear $outDir (in use). Close GloriaSetup.exe / the game, any Explorer window showing that folder, and any terminal whose current directory is inside it, then rerun. ($($_.Exception.Message))"
+    }
+}
 New-Item -ItemType Directory -Force -Path $outData | Out-Null
+
+# Committed catalogs (locales\zh-CN) are the baseline; work\translated only adds/overrides entries.
+function Read-Catalog([string]$path) {
+    $map = @{}
+    if (Test-Path $path) {
+        foreach ($tl in [System.IO.File]::ReadAllLines($path, [System.Text.Encoding]::UTF8)) {
+            if (-not $tl -or $tl.StartsWith("#")) { continue }
+            $p = $tl -split "`t", 2
+            if ($p.Count -eq 2 -and $p[0].Length -gt 0 -and $p[1].Trim().Length -gt 0) { $map[$p[0]] = $p[1] }
+        }
+    }
+    return $map
+}
+function Write-Catalog([string]$path, $map) {
+    $sb = New-Object System.Text.StringBuilder
+    $null = $sb.Append("# source_kr`ttarget_zh_cn`r`n")
+    $keys = [string[]]@($map.Keys)
+    [System.Array]::Sort($keys, [System.StringComparer]::Ordinal)
+    foreach ($k in $keys) { $null = $sb.Append("$k`t$($map[$k])`n") }
+    [System.IO.File]::WriteAllText($path, $sb.ToString().Replace("`r`n", "`n"), $utf8NoBom)
+}
+function Get-ChunkFiles([string]$filter) {
+    if (Test-Path $chunkDir) { return @(Get-ChildItem $chunkDir -Filter $filter | Sort-Object Name) }
+    return @()
+}
 
 # Sanitize any non-GBK characters (e.g. rare Unicode punctuation) to GBK-safe equivalents
 function Sanitize-GBK([string]$s) {
-    $s = $s.Replace('"', '”').Replace('♪', '～').Replace('・', '·').Replace('•', '·').Replace('—', '——').Replace('–', '-')
+    # Idempotent: committed catalogs are re-sanitized on every build, so a lone '—' becomes '——' exactly once
+    $s = $s.Replace('"', '”').Replace('♪', '～').Replace('・', '·').Replace('•', '·').Replace('–', '-')
+    $s = [regex]::Replace($s, '(?<!—)—(?!—)', '——')
+    $s = [regex]::Replace($s, '—{3,}', '——')
     # Replace any remaining non-GBK char safely
     $sb = New-Object System.Text.StringBuilder
     foreach ($ch in $s.ToCharArray()) {
@@ -37,8 +128,10 @@ function Sanitize-GBK([string]$s) {
 # ============================================================================
 # 1. Merge UI translations -> locales\zh-CN\ui_zh_cn.tsv & build\full_patch\data\ui_zh_cn.tsv
 # ============================================================================
-$uiSrcFiles = Get-ChildItem $chunkDir -Filter "ui_chunk_*.tsv" | Sort-Object Name
-$uiMap = [ordered]@{}
+$uiSrcFiles = Get-ChildItem -Path $chunkDir -Filter "ui_chunk_*.tsv" -ErrorAction SilentlyContinue | Sort-Object Name
+$uiMap = Read-Catalog (Join-Path $localeDir "ui_zh_cn.tsv")
+foreach ($k in @($uiMap.Keys)) { $uiMap[$k] = Sanitize-GBK $uiMap[$k] }
+$uiBaseline = $uiMap.Count
 $uiTranslated = 0
 $uiTotal = 0
 
@@ -189,21 +282,16 @@ foreach ($exUiName in @("ui_exe_extra_1.tsv", "ui_exe_extra_2.tsv")) {
     }
 }
 
-$uiSb = New-Object System.Text.StringBuilder
-$null = $uiSb.AppendLine("# source_kr`ttarget_zh_cn")
-foreach ($k in $uiMap.Keys) {
-    $null = $uiSb.AppendLine("$k`t$($uiMap[$k])")
-}
-$uiCatalogPath = Join-Path $localeDir "ui_zh_cn.tsv"
-[System.IO.File]::WriteAllText($uiCatalogPath, $uiSb.ToString(), $utf8NoBom)
-[System.IO.File]::WriteAllText((Join-Path $outData "ui_zh_cn.tsv"), $uiSb.ToString(), $utf8NoBom)
-Write-Host "[OK] Merged UI translations: $uiTranslated / $uiTotal (+ extra) -> data\ui_zh_cn.tsv"
+Write-Catalog (Join-Path $localeDir "ui_zh_cn.tsv") $uiMap
+Copy-Item (Join-Path $localeDir "ui_zh_cn.tsv") (Join-Path $outData "ui_zh_cn.tsv") -Force
+Write-Host "[OK] UI catalog: $($uiMap.Count) entries (baseline $uiBaseline, work chunks $uiTranslated / $uiTotal) -> data\ui_zh_cn.tsv"
 
 # ============================================================================
 # 2. Merge Script translations -> locales\zh-CN\scripts_zh_cn.tsv & rebuild all .sm files
 # ============================================================================
-$smSrcFiles = Get-ChildItem $chunkDir -Filter "sm_chunk_*.tsv" | Sort-Object Name
-$smMap = @{}
+$smSrcFiles = Get-ChunkFiles "sm_chunk_*.tsv"
+$smMap = Read-Catalog (Join-Path $localeDir "scripts_zh_cn.tsv")
+foreach ($k in @($smMap.Keys)) { $smMap[$k] = Sanitize-GBK $smMap[$k] }
 $smTranslated = 0
 $smTotal = 0
 
@@ -249,16 +337,11 @@ foreach ($exTsv in @("missing_extra_01.tsv", "missing_extra_02.tsv")) {
     }
 }
 
-$smSb = New-Object System.Text.StringBuilder
-$null = $smSb.AppendLine("# source_kr`ttarget_zh_cn")
-foreach ($k in $smMap.Keys) {
-    $null = $smSb.AppendLine("$k`t$($smMap[$k])")
-}
-[System.IO.File]::WriteAllText((Join-Path $localeDir "scripts_zh_cn.tsv"), $smSb.ToString(), $utf8NoBom)
-Write-Host "[OK] Merged Script translations: $smTranslated / $smTotal unique strings"
+Write-Catalog (Join-Path $localeDir "scripts_zh_cn.tsv") $smMap
+Write-Host "[OK] Script catalog: $($smMap.Count) entries (work chunks $smTranslated / $smTotal)"
 
 # Load NPC hover Discription <...> translations
-$discMap = @{}
+$discMap = Read-Catalog (Join-Path $localeDir "disc_zh_cn.tsv")
 foreach ($dt in @("missing_disc_01.tsv", "missing_disc_02.tsv")) {
     $dp = Join-Path $transDir $dt
     if (Test-Path $dp) {
@@ -271,11 +354,190 @@ foreach ($dt in @("missing_disc_01.tsv", "missing_disc_02.tsv")) {
         }
     }
 }
+Write-Catalog (Join-Path $localeDir "disc_zh_cn.tsv") $discMap
 Write-Host "[OK] Loaded $($discMap.Count) NPC hover Discription translations"
 
 # Rebuild all .sm files (prefer backup_orig_sm\ when patch was already installed!)
-$cmdRegex = [regex]'^(\s*(?:talk|add talk|대사준비|add monologue|direct hangul ex|direct hangul2|direct hangul|print hangul|String\.Add)\s*\([^"]*)"([^"]+)"(.*)$'
-$smSourceDir = if (Test-Path (Join-Path $GameDir "backup_orig_sm")) { Join-Path $GameDir "backup_orig_sm" } else { Join-Path $GameDir "data" }
+# The prefix skips bracketed expressions such as [get number("<Korean name>")]: those names are lookup keys
+# and must stay Korean, the text to translate is the first quoted string outside brackets.
+$cmdRegex = [regex]'^(\s*(?<cmd>talk|add talk|대사준비|add monologue|direct hangul ex|direct hangul2|direct hangul|print hangul|String\.Add)\s*\((?:[^"\[]|\[[^\]]*\])*)"([^"]+)"(.*)$'
+$dlgCmdRegex = [regex]'^\s*(talk|add talk|대사준비|add monologue)\s*\('
+
+# Story lines: a full sentence that ends a message block must end with a full stop.
+# - add talk (a player choice, spoken as one line) always ends a block
+# - talk / 대사준비 / add monologue end a block when the next statement is not the same command;
+#   a line followed by the same command is a sentence wrapped onto the next line and stays as is
+# Labels are not story text and never end with a full stop when they are a single clause:
+# signposts and place names, sound words, menu/action choices and system messages (see Test-LabelText).
+function Complete-Sentence([string]$cmd, [string]$kr, [string]$zh, [string[]]$lines, [int]$idx) {
+    if (Test-LabelText $cmd $kr) { return Remove-FinalStop $zh }
+    if ($cmd -notin @('talk', 'add talk', '대사준비', 'add monologue')) { return $zh }
+    $t = $zh.TrimEnd()
+    if ($t.Length -eq 0) { return $zh }
+    $endsBlock = $true
+    if ($cmd -ne 'add talk') {
+        for ($j = $idx + 1; $j -lt $lines.Count; $j++) {
+            $nx = $lines[$j].Trim()
+            if ($nx.Length -eq 0 -or $nx.StartsWith('//')) { continue }
+            $nm = $dlgCmdRegex.Match($nx)
+            $endsBlock = -not ($nm.Success -and $nm.Groups[1].Value -eq $cmd)
+            break
+        }
+    }
+    if (-not $endsBlock) { return $zh }
+    $last = $t[$t.Length - 1]
+    if ($last -eq [char]0xFF0C) { return $t.Substring(0, $t.Length - 1) + '。' }   # trailing '，'
+    if ([int]$last -ge 0x4E00 -and [int]$last -le 0x9FFF) { return $t + '。' }
+    return $zh
+}
+
+$soundWords = @('똑똑', '꼬르륵', '웅성웅성', '웅성', '소근소근')
+
+# True for text that is not a spoken/narrated sentence (judged on the Korean source):
+# - String.Add: system messages ("@7 진주반지를 얻었습니다.")
+# - add talk: action choices in plain form ("여행을 계속한다.", "뺨을 때린다.") and bare labels
+#   ("프로그램 종료", "이벤트 : 공주의 결혼식"); spoken choices ("그럼 전 이만 가볼께요.") stay story text
+# - add monologue: signposts ("남쪽 : 제드", "바이란 입구", "장비변경: 파밀라") and sound words ("웅성웅성")
+function Test-LabelText([string]$cmd, [string]$kr) {
+    $k = $kr.Trim()
+    switch ($cmd) {
+        'String.Add' { return $true }
+        'add talk' {
+            if ($k.Contains('..') -or $k.Contains(',')) { return $false }   # '그럼 전 이만 가볼께요,' is spoken
+            $core = $k.TrimEnd('.').TrimEnd()
+            if ($core -match '([\uAC00-\uD7A3])다$') {
+                $prev = $Matches[1]
+                # 계속한다 / 들른다 / 않는다: final consonant ㄴ before 다; 란다 / 단다 are spoken endings
+                return (((([int][char]$prev) - 0xAC00) % 28 -eq 4) -and $prev -notin @('란', '단'))
+            }
+            if ($k -match '[.!?~]') { return $false }
+            return ($k -notmatch '(요|다|께|죠|까|지|야|어|네)$')
+        }
+        'add monologue' {
+            if ($k -match '[.!?~,]') { return $false }
+            return ($k.Contains(':') -or $k -match '입구$' -or $k -in $soundWords)
+        }
+    }
+    return $false
+}
+
+# Drop a final '。' from a single clause (no other sentence punctuation inside); keeps padding spaces
+function Remove-FinalStop([string]$zh) {
+    $t = $zh.TrimEnd()
+    if ($t.Length -lt 2 -or $t[$t.Length - 1] -ne [char]0x3002) { return $zh }
+    $body = $t.Substring(0, $t.Length - 1)
+    if ($body -match '[，。！？；…、,!?;]') { return $zh }
+    return $body + $zh.Substring($t.Length)
+}
+
+# ----------------------------------------------------------------------------
+# Fixes for bugs in the ORIGINAL scripts (applied to the Korean text before translation)
+# - A missing script file makes the engine call Application.Terminate (game silently quits):
+#   melroam.sm "introduce a man to Riril" runs ryrl-*.sm, bairan.sm secret door runs bai-dun1.sm,
+#   dungeon7.sm "accept the deal" runs arrest0.sm. None of these files ever shipped (cut content).
+# - Sound effects named w-ghost / w-magic / w-power only exist as W_GHOST / W_MAGIC / W_POWER.WAV.
+# ----------------------------------------------------------------------------
+$scriptFixesAll = @(
+    @{ Find = 'play WAV("w-ghost")'; Replace = 'play WAV("w_ghost")' },
+    @{ Find = 'play WAV("w-magic")'; Replace = 'play WAV("w_magic")' },
+    @{ Find = 'play WAV("w-power")'; Replace = 'play WAV("w_power")' }
+)
+$scriptFixes = @{
+    'melroam.sm'  = @(
+        @{ Find = 'run script("ryrl-lyn")'; Replace = '' },
+        @{ Find = 'run script("ryrl-jun")'; Replace = '' },
+        @{ Find = 'run script("ryrl-led")'; Replace = '' },
+        @{ Find = 'run script("ryrl-jur")'; Replace = '' }
+    )
+    'bairan.sm'   = @(
+        @{ Find = 'run script("bai-dun1")'
+           Replace = "clear monologue(1)`r`n      add monologue(1,`"안쪽은 무너져서 막혀 있어..`",255,255,255)`r`n      set monologue(1,0,1,0)" },
+        @{ Find = 'add tlak(47,'; Replace = 'add talk(47,' }                       # typo: choice 47 never offered
+    )
+    'dungeon7.sm' = @(
+        @{ Find = 'add talk(2,"알겠습니다.. 그럼 약속은 꼭 지켜주세요.")'; Replace = '' }
+    )
+    # Misspelled commands/conditions. The interpreter ignores unknown commands and evaluates an
+    # unknown condition as false, so each typo silently drops a choice, a stat change or a branch.
+    'matilad.sm'  = @(
+        @{ Find = 'add tall(12,'; Replace = 'add talk(12,' }                       # choice 12 never offered
+    )
+    'saphis6.sm'  = @(
+        @{ Find = 'if less then([get var(36)],70)'; Replace = 'if less than([get var(36)],70)' }  # Elphion low-affection branch unreachable
+    )
+    'medivald.sm' = @(
+        @{ Find = 'if not flag is(600)'; Replace = 'if not flag is set(600)' }     # comet rumour shown even after flag 600
+    )
+    'masters.sm'  = @(
+        @{ Find = 'add vat(품위,-3)'; Replace = 'add var(품위,-3)' }                # stat change lost
+    )
+    'dance0.sm'   = @(
+        @{ Find = 'turn perspn('; Replace = 'turn person(' },
+        @{ Find = 'set monolougue('; Replace = 'set monologue(' },                # monologue never shown
+        @{ Find = 'clear monolougue('; Replace = 'clear monologue(' }
+    )
+    'tomb0.sm'    = @(
+        @{ Find = 'scroll lock()'; Replace = 'lock scroll()' }                    # scroll lock never released
+    )
+    'anxid.sm'    = @(
+        @{ Find = 'scroll lock()'; Replace = 'lock scroll()' }
+    )
+}
+# Original authoring typos: unbalanced quotes in ~30 dialogue/move lines. The engine shows such
+# lines garbled (and they could not be matched for translation), so balance them first.
+$quoteFixesExact = @(
+    @{ Find = "talk('헤헷.. 좋은 하루 되세요!`")";                  Replace = 'talk("헤헷.. 좋은 하루 되세요!")' },
+    @{ Find = "계승한 자였다.')";                                  Replace = '계승한 자였다.")' },
+    @{ Find = "talk(`"'물-땅-불-바람`"으로";                        Replace = "talk(`"'물-땅-불-바람'으로" },
+    @{ Find = "talk(`"'제발이리온`"이라는";                         Replace = "talk(`"'제발이리온'이라는" }
+)
+$quoteCmd = '(?:talk|add talk|대사준비|add monologue|이동준비)'
+$quoteRules = @(
+    # cmd(N,text")  -> cmd(N,"text")          (missing opening quote)
+    @{ Rx = [regex]('^(\s*' + $quoteCmd + '\s*\([^",()]*,)([^"(),\s][^"]*"(?:,[^"]*)?\)\s*)$'); Rep = '$1"$2' },
+    # cmd("text)    -> cmd("text")            (missing closing quote before the parenthesis)
+    @{ Rx = [regex]('^(\s*' + $quoteCmd + '\s*\((?:[^"]*,)?"[^"]*?)(\)\s*)$'); Rep = '$1"$2' },
+    # cmd("text     -> cmd("text")            (missing closing quote and parenthesis)
+    @{ Rx = [regex]('^(\s*' + $quoteCmd + '\s*\((?:[^"]*,)?"[^"]*[^)\s])\s*$'); Rep = '$1")' }
+)
+function Repair-Quotes([string]$text) {
+    foreach ($fx in $quoteFixesExact) { $text = $text.Replace($fx.Find, $fx.Replace) }
+    $parts = [regex]::Split($text, '(\r?\n)')
+    for ($k = 0; $k -lt $parts.Count; $k += 2) {
+        $ln = $parts[$k]
+        if ((($ln.Length - $ln.Replace('"', '').Length) % 2) -eq 0 -or $ln.TrimStart().StartsWith('//')) { continue }
+        foreach ($r in $quoteRules) {
+            if ($r.Rx.IsMatch($ln)) { $parts[$k] = $r.Rx.Replace($ln, $r.Rep); break }
+        }
+    }
+    return ($parts -join '')
+}
+
+function Apply-ScriptFixes([string]$fileName, [string]$text) {
+    $text = Repair-Quotes $text
+    foreach ($fx in $scriptFixesAll) { $text = $text.Replace($fx.Find, $fx.Replace) }
+    $key = $fileName.ToLowerInvariant()
+    if ($scriptFixes.ContainsKey($key)) {
+        foreach ($fx in $scriptFixes[$key]) {
+            if (-not $text.Contains($fx.Find)) { Write-Host "[SKIP] Script fix already absent in ${fileName} (fixed upstream?): $($fx.Find)"; continue }
+            $text = $text.Replace($fx.Find, $fx.Replace)
+        }
+    }
+    return $text
+}
+
+# Split keeping each line's own terminator (a few original scripts mix bare LF into CRLF files)
+function Split-Lines([string]$text) {
+    $parts = [regex]::Split($text, '(\r?\n)')
+    $ls = New-Object System.Collections.Generic.List[string]
+    $ss = New-Object System.Collections.Generic.List[string]
+    for ($k = 0; $k -lt $parts.Count; $k += 2) {
+        $ls.Add($parts[$k])
+        $ss.Add($(if ($k + 1 -lt $parts.Count) { $parts[$k + 1] } else { '' }))
+    }
+    return @($ls.ToArray(), $ss.ToArray())
+}
+$smSourceDir = $origDataDir
 $origSmFiles = Get-ChildItem (Join-Path $smSourceDir "*.sm") | Sort-Object Name
 $rebuiltFiles = 0
 $totalReplacedLines = 0
@@ -289,10 +551,12 @@ foreach ($f in $origSmFiles) {
 
     $origBytes = [System.IO.File]::ReadAllBytes($srcPath)
     $origText  = $cp949.GetString($origBytes)
-    $lines     = $origText.Split(@("`r`n"), [System.StringSplitOptions]::None)
+    $fixedText = Apply-ScriptFixes $f.Name $origText
+    $changed   = ($fixedText -cne $origText)
+    $origText  = $fixedText
+    $lines, $seps = Split-Lines $origText
 
     $ms = New-Object System.IO.MemoryStream
-    $changed = $false
     $inDisc = $false
     for ($idx = 0; $idx -lt $lines.Count; $idx++) {
         $line = $lines[$idx]
@@ -362,10 +626,7 @@ foreach ($f in $origSmFiles) {
             if ($m.Success -and $m.Groups[2].Value -match '[\uAC00-\uD7A3]') {
                 $kr = $m.Groups[2].Value
                 if ($smMap.ContainsKey($kr)) {
-                    $zhLine = $smMap[$kr]
-                    if ($m.Groups[1].Value -match '(?i)^\s*add\s+talk\(' -and $zhLine.EndsWith('。')) {
-                        $zhLine = $zhLine.Substring(0, $zhLine.Length - 1)
-                    }
+                    $zhLine = Complete-Sentence $m.Groups['cmd'].Value $kr $smMap[$kr] $lines $idx
                     $bPre = $cp949.GetBytes($m.Groups[1].Value + '"')
                     $bTxt = $cp936Safe.GetBytes($zhLine)
                     $bSuf = $cp949.GetBytes('"' + $m.Groups[3].Value)
@@ -384,10 +645,7 @@ foreach ($f in $origSmFiles) {
                 $ms.Write($bLine, 0, $bLine.Length)
             }
         }
-        if ($idx -lt $lines.Count - 1) {
-            $ms.WriteByte(0x0D)
-            $ms.WriteByte(0x0A)
-        }
+        $bSep = $cp949.GetBytes($seps[$idx]); $ms.Write($bSep, 0, $bSep.Length)
     }
     if ($changed) {
         [System.IO.File]::WriteAllBytes((Join-Path $outData $f.Name), $ms.ToArray())
@@ -402,7 +660,7 @@ Write-Host "[OK] Rebuilt $rebuiltFiles .sm files ($totalReplacedLines dialogue +
 # ============================================================================
 $plainSrc = Join-Path $chunkDir "plain_chunk_01.tsv"
 $plainTr  = Join-Path $transDir "plain_chunk_01.tsv"
-$plainMap = @{}
+$plainMap = Read-Catalog (Join-Path $localeDir "plain_zh_cn.tsv")
 if ((Test-Path $plainSrc) -and (Test-Path $plainTr)) {
     $tMap = @{}
     foreach ($tl in (Get-Content $plainTr -Encoding UTF8 | Where-Object { $_ })) {
@@ -416,14 +674,14 @@ if ((Test-Path $plainSrc) -and (Test-Path $plainTr)) {
         }
     }
 }
+Write-Catalog (Join-Path $localeDir "plain_zh_cn.tsv") $plainMap
 $plainFiles = @('staff0.sm','byulbram.sm','SMGAL.SM','LOGO.SM','PROLOG1.SM','PROLOG2.SM','title.sm','TITLE0.SM','title1.sm','title2.sm','title3.sm','title4.sm','TITLE5.SM','title6.sm','title7.sm','title8.sm','title9.sm','title10.sm','title11.sm','title12.sm','title13.sm')
 $plainRebuilt = 0
 foreach ($fn in $plainFiles) {
-    $srcPath = Join-Path $GameDir "backup_orig_sm\$fn"
-    if (-not (Test-Path $srcPath)) { $srcPath = Join-Path $GameDir "data\$fn" }
+    $srcPath = Join-Path $origDataDir $fn
     if (-not (Test-Path $srcPath)) { continue }
     $origText = $cp949.GetString([System.IO.File]::ReadAllBytes($srcPath))
-    $lines = $origText.Split(@("`r`n"), [System.StringSplitOptions]::None)
+    $lines, $seps = Split-Lines $origText
     $ms = New-Object System.IO.MemoryStream
     $changed = $false
     for ($idx = 0; $idx -lt $lines.Count; $idx++) {
@@ -436,7 +694,7 @@ foreach ($fn in $plainFiles) {
             $bLine = $cp949.GetBytes($line)
             $ms.Write($bLine, 0, $bLine.Length)
         }
-        if ($idx -lt $lines.Count - 1) { $ms.WriteByte(0x0D); $ms.WriteByte(0x0A) }
+        $bSep = $cp949.GetBytes($seps[$idx]); $ms.Write($bSep, 0, $bSep.Length)
     }
     if ($changed) {
         [System.IO.File]::WriteAllBytes((Join-Path $outData $fn), $ms.ToArray())
@@ -447,7 +705,7 @@ foreach ($fn in $plainFiles) {
 
 $shopSrc = Join-Path $chunkDir "shop_chunk_01.tsv"
 $shopTr  = Join-Path $transDir "shop_chunk_01.tsv"
-$shopMap = @{}
+$shopMap = Read-Catalog (Join-Path $localeDir "shop_zh_cn.tsv")
 if ((Test-Path $shopSrc) -and (Test-Path $shopTr)) {
     $tMap = @{}
     foreach ($tl in (Get-Content $shopTr -Encoding UTF8 | Where-Object { $_ })) {
@@ -461,11 +719,12 @@ if ((Test-Path $shopSrc) -and (Test-Path $shopTr)) {
         }
     }
 }
+Write-Catalog (Join-Path $localeDir "shop_zh_cn.tsv") $shopMap
 $shopRebuilt = 0
-$shopDir = if (Test-Path (Join-Path $GameDir "backup_orig_sm")) { Join-Path $GameDir "backup_orig_sm" } else { Join-Path $GameDir "data" }
+$shopDir = $origDataDir
 foreach ($f in (Get-ChildItem $shopDir -Filter "*.sm" | Where-Object { $_.Name -match '(?i)-(foo|ite|wep)\d\.sm$|^item|^village' })) {
     $origText = $cp949.GetString([System.IO.File]::ReadAllBytes($f.FullName))
-    $lines = $origText.Split(@("`r`n"), [System.StringSplitOptions]::None)
+    $lines, $seps = Split-Lines $origText
     $ms = New-Object System.IO.MemoryStream
     $changed = $false
     for ($idx = 0; $idx -lt $lines.Count; $idx++) {
@@ -480,7 +739,7 @@ foreach ($f in (Get-ChildItem $shopDir -Filter "*.sm" | Where-Object { $_.Name -
             $bLine = $cp949.GetBytes($line)
             $ms.Write($bLine, 0, $bLine.Length)
         }
-        if ($idx -lt $lines.Count - 1) { $ms.WriteByte(0x0D); $ms.WriteByte(0x0A) }
+        $bSep = $cp949.GetBytes($seps[$idx]); $ms.Write($bSep, 0, $bSep.Length)
     }
     if ($changed) {
         [System.IO.File]::WriteAllBytes((Join-Path $outData $f.Name), $ms.ToArray())
@@ -491,93 +750,241 @@ foreach ($f in (Get-ChildItem $shopDir -Filter "*.sm" | Where-Object { $_.Name -
 Write-Host "[OK] Rebuilt $plainRebuilt plain-text Credits/Bonus .sm files and $shopRebuilt shop .sm files"
 
 # ============================================================================
-# 3. Stage DLLs, WAV fix script, and install/uninstall batch scripts
+# 3. Localized images, DLLs, font, optional BGM, WAV fix script, install/uninstall scripts
 # ============================================================================
+& (Join-Path $repoRoot "tools\build_images.ps1") -GameDir $GameDir -OrigDataDir $pristineDataDir
+
+# Ship every 4.0.3 file the steps above did not already produce (scripts without Korean text,
+# STATUS.JPG, gate.jpg, sounds), plus the v4.0.3 exe and Gogma.dat for the game folder.
+foreach ($n in $upstreamData) {
+    if (-not (Test-Path (Join-Path $outData $n))) { Copy-Item (Join-Path $origDataDir $n) (Join-Path $outData $n) -Force }
+}
+Copy-Item (Join-Path $upstreamDir "hergloria.exe") (Join-Path $outDir "hergloria.exe") -Force
+if (Test-Path (Join-Path $upstreamDir "Gogma.dat")) { Copy-Item (Join-Path $upstreamDir "Gogma.dat") (Join-Path $outDir "Gogma.dat") -Force }
+
+# Dialogue portraits: the CD ships FACEBMP.bmp / FACEBMP2.BMP as all-black placeholders, so the engine
+# blits nothing next to the dialogue box. Use the full portrait sheets when present (repo root or patch\data).
+foreach ($face in @("FACEBMP.bmp", "FACEBMP2.BMP")) {
+    $src = @((Join-Path $upstreamDir "data\$face"), (Join-Path $repoRoot $face)) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($src) { Copy-Item $src (Join-Path $outData $face) -Force; Write-Host "[OK] Portrait sheet $face" }
+    else { Write-Warning "$face not found (repo root or patch\data): dialogue portraits stay blank." }
+}
+
 Copy-Item (Join-Path $repoRoot "build\gloria_hook\version.dll") (Join-Path $outDir "version.dll") -Force
 Copy-Item (Join-Path $repoRoot "build\gloria_ddraw\ddraw.dll")  (Join-Path $outDir "ddraw.dll")   -Force
+Copy-Item (Join-Path $repoRoot "src\gloria_ddraw\gloria_video.ini") (Join-Path $outDir "gloria_video.ini") -Force
 Copy-Item (Join-Path $repoRoot "tools\fix_wav_filenames.ps1")   (Join-Path $outDir "fix_wav_filenames.ps1") -Force
+Copy-Item (Join-Path $repoRoot "tools\extract_cd3_bgm.ps1")     (Join-Path $outDir "extract_cd3_bgm.ps1") -Force
+
 $fontSrc = Join-Path $repoRoot "assets\LXGWWenKaiMonoGBScreen.ttf"
 $licSrc  = Join-Path $repoRoot "assets\LXGWWenKai_OFL.txt"
 if (Test-Path $fontSrc) {
     Copy-Item $fontSrc (Join-Path $outData "gloria_font.ttf") -Force
     if (Test-Path $licSrc) { Copy-Item $licSrc (Join-Path $outData "gloria_font_OFL.txt") -Force }
 }
+# BGM extracted by tools\extract_cd3_bgm.ps1 (build\music) is bundled only for local installs;
+# do not redistribute these copyrighted tracks.
+$musicSrc = Join-Path $repoRoot "build\music"
+if (-not $Release -and (Test-Path (Join-Path $musicSrc "track02.wav"))) {
+    $musicOut = Join-Path $outDir "music"
+    New-Item -ItemType Directory -Force -Path $musicOut | Out-Null
+    Copy-Item (Join-Path $musicSrc "track*.wav") $musicOut -Force
+    Write-Host "[OK] Bundled BGM from build\music"
+}
 
-$installBat = @'
+# Files the patch adds that the original game does not have: never back them up, delete them on uninstall.
+# ASCII names only: cmd.exe reads the list; a stray non-ASCII sound file is just left behind on uninstall.
+$patchOnly = @(Get-ChildItem $outData -File | Where-Object { -not (Test-Path (Join-Path $pristineDataDir $_.Name)) -and $_.Name -match '^[\x20-\x7E]+$' } | ForEach-Object { $_.Name })
+[System.IO.File]::WriteAllText((Join-Path $outDir "patch_new_files.txt"), (($patchOnly | Sort-Object) -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
+
+# One-click installer (CD1+CD2+CD3 -> game + BGM + patch). Built with the csc.exe that ships with
+# .NET Framework 4.x, so no Visual Studio is needed. The patch (data\, DLLs, patch_new_files.txt) is
+# embedded as patch.zip so GloriaSetup.exe works on its own from any folder.
+$csc = @("$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe", "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe") |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+$setupSrc = Join-Path $repoRoot "src\gloria_setup"
+if ($csc) {
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $patchZip = Join-Path $repoRoot "build\gloria_setup_patch.zip"
+    if (Test-Path $patchZip) { Remove-Item $patchZip -Force }
+    $zip = [System.IO.Compression.ZipFile]::Open($patchZip, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $entries = @(Get-ChildItem $outData -File | ForEach-Object { @($_.FullName, "data/$($_.Name)") }) +
+            @("version.dll", "ddraw.dll", "gloria_video.ini", "hergloria.exe", "Gogma.dat", "patch_new_files.txt" | Where-Object { Test-Path (Join-Path $outDir $_) } |
+                ForEach-Object { @((Join-Path $outDir $_), $_) })
+        for ($i = 0; $i -lt $entries.Count; $i += 2) {
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entries[$i], $entries[$i + 1], [System.IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally { $zip.Dispose() }
+    & $csc /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll `
+        "/win32manifest:$(Join-Path $setupSrc 'app.manifest')" "/win32icon:$(Join-Path $repoRoot 'assets\game.ico')" `
+        "/resource:$(Join-Path $repoRoot 'assets\logo_cn_alpha.png'),logo.png" "/resource:$patchZip,patch.zip" `
+        "/out:$(Join-Path $outDir 'GloriaSetup.exe')" (Join-Path $setupSrc "GloriaSetup.cs") (Join-Path $setupSrc "SetupUI.cs")
+    if ($LASTEXITCODE -ne 0) { throw "GloriaSetup.exe failed to compile" }
+    Remove-Item $patchZip -Force
+    Write-Host "[OK] Built GloriaSetup.exe (standalone, patch embedded)"
+} else {
+    Write-Warning ".NET Framework 4 csc.exe not found: GloriaSetup.exe was not built (install_patch.bat still works)."
+}
+
+# Batch files must be CRLF + ASCII: cmd.exe misparses LF-only scripts.
+function Write-Bat([string]$path, [string]$text) {
+    $text = ($text -replace "`r`n", "`n") -replace "`n", "`r`n"
+    [System.IO.File]::WriteAllText($path, $text, [System.Text.Encoding]::ASCII)
+}
+
+$manifestInputs = (Get-Content (Join-Path $repoRoot "manifest\inputs.json") -Raw -Encoding UTF8 | ConvertFrom-Json).inputs
+$exeSha    = $manifestInputs | Where-Object { $_.role -eq "installed_exe" } | Select-Object -ExpandProperty sha256
+$exeSha403 = $manifestInputs | Where-Object { $_.role -eq "patched_exe" } | Select-Object -ExpandProperty sha256
+
+$batFindTarget = @'
 @echo off
-setlocal
+setlocal EnableExtensions
 set "TARGET="
 if not "%~1"=="" set "TARGET=%~1"
 if not defined TARGET if exist "%~dp0hergloria.exe" set "TARGET=%~dp0"
+if not defined TARGET if exist "%~dp0..\hergloria.exe" set "TARGET=%~dp0.."
 if not defined TARGET if exist "C:\Program Files (x86)\hergloria\hergloria.exe" set "TARGET=C:\Program Files (x86)\hergloria"
 if not defined TARGET if exist "C:\Program Files\hergloria\hergloria.exe" set "TARGET=C:\Program Files\hergloria"
 if not defined TARGET (
     echo hergloria.exe was not found in the default folder.
-    set /p "TARGET=Please enter or drag your hergloria game folder path here: "
+    set /p "TARGET=Please enter or drag your hergloria game folder here: "
 )
+set "TARGET=%TARGET:"=%"
 if "%TARGET:~-1%"=="\" set "TARGET=%TARGET:~0,-1%"
 if not exist "%TARGET%\hergloria.exe" (
     echo [ERROR] hergloria.exe not found in "%TARGET%"
     pause
     exit /b 1
 )
+copy /y nul "%TARGET%\data\.gloria_write_test" >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] Cannot write to "%TARGET%". Right-click this file and choose "Run as administrator".
+    pause
+    exit /b 1
+)
+del /f /q "%TARGET%\data\.gloria_write_test" >nul 2>&1
+'@
 
-echo [1/4] Backing up original scripts (first install only)...
+$installBat = $batFindTarget + @'
+
+set "EXEHASH="
+for /f "skip=1 delims=" %%H in ('certutil -hashfile "%TARGET%\hergloria.exe" SHA256 2^>nul') do if not defined EXEHASH set "EXEHASH=%%H"
+if defined EXEHASH set "EXEHASH=%EXEHASH: =%"
+set "KNOWNEXE="
+if /i "%EXEHASH%"=="@@EXE_SHA@@" set "KNOWNEXE=1"
+if /i "%EXEHASH%"=="@@EXE_SHA_403@@" set "KNOWNEXE=1"
+if not defined KNOWNEXE (
+    echo [WARNING] hergloria.exe is neither the Korean v4.0.0 nor the v4.0.3 build.
+    echo           It will be replaced by the bundled v4.0.3 executable ^(the original is backed up^).
+    choice /c YN /m "Install anyway"
+    if errorlevel 2 exit /b 1
+)
+
+echo [1/4] Backing up original files (first install only)...
 if not exist "%TARGET%\backup_orig_sm" (
-    mkdir "%TARGET%\backup_orig_sm" 2>nul
-    if errorlevel 1 (
-        echo [ERROR] Permission denied. Please right-click install_patch.bat and choose "Run as administrator".
-        pause
-        exit /b 1
-    )
+    mkdir "%TARGET%\backup_orig_sm"
     xcopy /y /q "%TARGET%\data\*.sm" "%TARGET%\backup_orig_sm\" >nul
-    if exist "%TARGET%\data\prologue.sm.orig.bak" (
-        copy /y "%TARGET%\data\prologue.sm.orig.bak" "%TARGET%\backup_orig_sm\prologue.sm" >nul
+    if exist "%TARGET%\data\prologue.sm.orig.bak" copy /y "%TARGET%\data\prologue.sm.orig.bak" "%TARGET%\backup_orig_sm\prologue.sm" >nul
+)
+if not exist "%TARGET%\backup_orig_data" mkdir "%TARGET%\backup_orig_data"
+for %%F in ("%~dp0data\*") do (
+    findstr /i /x /l /c:"%%~nxF" "%~dp0patch_new_files.txt" >nul 2>&1
+    if errorlevel 1 (
+        if /i not "%%~xF"==".sm" if exist "%TARGET%\data\%%~nxF" if not exist "%TARGET%\backup_orig_data\%%~nxF" copy /y "%TARGET%\data\%%~nxF" "%TARGET%\backup_orig_data\" >nul
+    ) else (
+        if exist "%TARGET%\backup_orig_data\%%~nxF" del /f /q "%TARGET%\backup_orig_data\%%~nxF" >nul 2>&1
     )
 )
 
-echo [2/4] Installing No-CD + Windows 10/11 DirectDraw + Chinese hook DLLs...
+echo [2/4] Installing v4.0.3 executable + No-CD / DirectDraw / Chinese hook DLLs...
+if not exist "%TARGET%\backup_orig_root" (
+    mkdir "%TARGET%\backup_orig_root"
+    copy /y "%TARGET%\hergloria.exe" "%TARGET%\backup_orig_root\" >nul
+    if exist "%TARGET%\Gogma.dat" copy /y "%TARGET%\Gogma.dat" "%TARGET%\backup_orig_root\" >nul
+)
+copy /y "%~dp0hergloria.exe" "%TARGET%\hergloria.exe" >nul || goto :copyfail
+if exist "%~dp0Gogma.dat" copy /y "%~dp0Gogma.dat" "%TARGET%\Gogma.dat" >nul || goto :copyfail
 del /f /q "%TARGET%\ddraw.ini" 2>nul
-copy /y "%~dp0version.dll" "%TARGET%\version.dll" >nul
-copy /y "%~dp0ddraw.dll"   "%TARGET%\ddraw.dll"   >nul
+copy /y "%~dp0version.dll" "%TARGET%\version.dll" >nul || goto :copyfail
+copy /y "%~dp0ddraw.dll"   "%TARGET%\ddraw.dll"   >nul || goto :copyfail
+if not exist "%TARGET%\gloria_video.ini" copy /y "%~dp0gloria_video.ini" "%TARGET%\gloria_video.ini" >nul
 
 echo [3/4] Installing Chinese scripts, localized images, and UI dictionary...
-xcopy /y /q "%~dp0data\*" "%TARGET%\data\" >nul
+xcopy /y /q "%~dp0data\*" "%TARGET%\data\" >nul || goto :copyfail
 
 echo [4/4] Installing CD3 BGM tracks (if present) and normalizing Korean WAV filenames...
-if exist "%~dp0..\music\track02.wav" (
+set "MUSICSRC="
+if exist "%~dp0music\track02.wav" set "MUSICSRC=%~dp0music"
+if not defined MUSICSRC if exist "%~dp0..\music\track02.wav" set "MUSICSRC=%~dp0..\music"
+if defined MUSICSRC (
     if not exist "%TARGET%\music" mkdir "%TARGET%\music"
-    xcopy /y /q /d "%~dp0..\music\track*.wav" "%TARGET%\music\" >nul
+    xcopy /y /q /d "%MUSICSRC%\track*.wav" "%TARGET%\music\" >nul
+) else (
+    echo        No BGM found: the game runs silently without music\track02.wav..track24.wav.
 )
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0fix_wav_filenames.ps1" -GameDir "%TARGET%"
 
 echo.
-echo [DONE] Full Chinese + No-CD + BGM patch installed to "%TARGET%"!
-echo Run "%TARGET%\hergloria.exe" directly (works on zh-CN / ja-JP / en-US / ko-KR Windows, no Locale Emulator required).
-echo Tip: Drag border/Maximize to scale; press Alt+Enter for borderless fullscreen.
+echo [DONE] Chinese + No-CD patch installed to "%TARGET%"
+echo Run "%TARGET%\hergloria.exe" directly (no Locale Emulator required).
+echo Tip: drag the border / maximize to scale; Alt+Enter toggles borderless fullscreen.
+pause
+exit /b 0
+
+:copyfail
+echo [ERROR] Copy failed. Close the game and run this file as administrator.
+pause
+exit /b 1
+'@
+$installBat = $installBat.Replace("@@EXE_SHA_403@@", $exeSha403).Replace("@@EXE_SHA@@", $exeSha)
+
+# Players extract BGM from their own CD3 image (.mds + .mdf) into music\ next to the installer.
+$bgmBat = @'
+@echo off
+setlocal EnableExtensions
+set "MDS=%~1"
+if not defined MDS set /p "MDS=Drag your CD3 image (.mds, with the .mdf beside it) here and press Enter: "
+set "MDS=%MDS:"=%"
+if not exist "%MDS%" (
+    echo [ERROR] File not found: "%MDS%"
+    pause
+    exit /b 1
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0extract_cd3_bgm.ps1" -MdsPath "%MDS%" -OutDir "%~dp0music"
+if errorlevel 1 (
+    echo [ERROR] BGM extraction failed.
+    pause
+    exit /b 1
+)
+echo [DONE] BGM extracted to "%~dp0music". Now run install_patch.bat (or run it again).
 pause
 '@
-[System.IO.File]::WriteAllText((Join-Path $outDir "install_patch.bat"), $installBat, [System.Text.Encoding]::ASCII)
+Write-Bat (Join-Path $outDir "extract_bgm.bat") $bgmBat
+Write-Bat (Join-Path $outDir "install_patch.bat") $installBat
 
-$uninstallBat = @'
-@echo off
-setlocal
-set "TARGET="
-if not "%~1"=="" set "TARGET=%~1"
-if not defined TARGET if exist "%~dp0hergloria.exe" set "TARGET=%~dp0"
-if not defined TARGET if exist "C:\Program Files (x86)\hergloria\hergloria.exe" set "TARGET=C:\Program Files (x86)\hergloria"
-if not defined TARGET (
-    set /p "TARGET=Please enter your hergloria game folder path: "
+$uninstallBat = $batFindTarget + @'
+
+if exist "%TARGET%\backup_orig_root" (
+    xcopy /y /q "%TARGET%\backup_orig_root\*" "%TARGET%\" >nul
+    rmdir /s /q "%TARGET%\backup_orig_root"
 )
-if "%TARGET:~-1%"=="\" set "TARGET=%TARGET:~0,-1%"
-if exist "%TARGET%\backup_orig_sm\prologue.sm" (
+if exist "%TARGET%\backup_orig_sm\*.sm" (
     xcopy /y /q "%TARGET%\backup_orig_sm\*.sm" "%TARGET%\data\" >nul
     rmdir /s /q "%TARGET%\backup_orig_sm"
 )
-del /f /q "%TARGET%\version.dll" "%TARGET%\ddraw.dll" "%TARGET%\ddraw.ini" "%TARGET%\data\ui_zh_cn.tsv" "%TARGET%\data\gloria_font.ttf" "%TARGET%\data\gloria_font_OFL.txt" 2>nul
-echo [OK] Patch removed and original scripts restored.
+if exist "%TARGET%\backup_orig_data" (
+    for %%F in ("%~dp0data\*") do (
+        if /i not "%%~xF"==".sm" if not exist "%TARGET%\backup_orig_data\%%~nxF" del /f /q "%TARGET%\data\%%~nxF" 2>nul
+    )
+    xcopy /y /q "%TARGET%\backup_orig_data\*" "%TARGET%\data\" >nul
+    rmdir /s /q "%TARGET%\backup_orig_data"
+)
+for /f "usebackq delims=" %%N in ("%~dp0patch_new_files.txt") do del /f /q "%TARGET%\data\%%N" 2>nul
+del /f /q "%TARGET%\version.dll" "%TARGET%\ddraw.dll" "%TARGET%\ddraw.ini" "%TARGET%\gloria_video.ini" "%TARGET%\data\ui_zh_cn.tsv" "%TARGET%\data\gloria_font.ttf" "%TARGET%\data\gloria_font_OFL.txt" 2>nul
+echo [OK] Patch removed and original scripts/images restored (the music folder was kept).
 pause
 '@
-[System.IO.File]::WriteAllText((Join-Path $outDir "uninstall_patch.bat"), $uninstallBat, [System.Text.Encoding]::ASCII)
+Write-Bat (Join-Path $outDir "uninstall_patch.bat") $uninstallBat
 
 Write-Host "[OK] Full patch staged at $outDir"
