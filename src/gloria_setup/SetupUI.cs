@@ -611,6 +611,17 @@ namespace GloriaSetup
             return answer;
         }
 
+        // Alt+F4 / "Close window" on the taskbar bypass the close button: ask the same question
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (installing && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                if (overlay == null) TryClose();   // never replace an open question the installer is waiting on
+            }
+            base.OnFormClosing(e);
+        }
+
         void TryClose()
         {
             if (installing)

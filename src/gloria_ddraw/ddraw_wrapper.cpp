@@ -488,6 +488,11 @@ public:
         FpuGuard fpu;
         if (!ok) return false;
         if (cw != m_bbW || ch != m_bbH) {
+            // ResizeBuffers fails while the context still holds the back buffer: unbind it first.
+            // Without this every resize dropped the device, and after three resizes (maximize,
+            // Alt+Enter, dragging the border) the game was stuck on the GDI fallback.
+            m_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            m_ctx->Flush();
             SafeRelease(m_rtv);
             if (FAILED(m_sc->ResizeBuffers(0, static_cast<UINT>(cw), static_cast<UINT>(ch), DXGI_FORMAT_UNKNOWN, 0)) ||
                 !CreateTarget()) {
@@ -534,6 +539,7 @@ public:
         m_ctx->Draw(3, 0);
         HRESULT hr = m_sc->Present(0, 0);
         if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) return Fail();
+        m_failures = 0;   // only consecutive failures give up on the GPU path
         return true;
     }
 
