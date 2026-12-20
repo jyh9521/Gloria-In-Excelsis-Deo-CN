@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -178,12 +179,122 @@ static bool LookupUiExactOrTrim(const std::string& key, std::wstring& out) {
     return false;
 }
 
+// Both CP949 and GBK are DBCS: a lead byte 0x81..0xFE is followed by a trail byte that may be
+// 0x40..0x7E (e.g. '[' 0x5B, ']' 0x5D). Never treat a trail byte as an ASCII delimiter.
+static inline size_t DbcsCharLen(const std::string& s, size_t i) {
+    return (static_cast<unsigned char>(s[i]) >= 0x81 && i + 1 < s.size()) ? 2 : 1;
+}
+
+static size_t DbcsFind(const std::string& s, char ch, size_t from = 0) {
+    for (size_t i = from; i < s.size(); i += DbcsCharLen(s, i)) {
+        if (s[i] == ch) return i;
+    }
+    return std::string::npos;
+}
+
+// True when `suffix` ends `s` exactly on a DBCS character boundary
+static bool DbcsEndsWith(const std::string& s, const char* suffix) {
+    size_t sl = strlen(suffix);
+    if (s.size() <= sl || s.compare(s.size() - sl, sl, suffix) != 0) return false;
+    size_t cut = s.size() - sl;
+    size_t i = 0;
+    while (i < cut) i += DbcsCharLen(s, i);
+    return i == cut;
+}
+
+// Korean particles the engine appends to a name before a fixed sentence tail
+// (0x0050BD57 picks 을/를, 0x0050BDE4 picks 으로/로 from the last syllable's final consonant)
+static const char* const kKrParticles[] = {
+    "\xC0\xB8\xB7\xCE", "\xB7\xCE", "\xC0\xBB", "\xB8\xA6",               // 으로 로 을 를
+    "\xC0\xCC", "\xB0\xA1", "\xC0\xBA", "\xB4\xC2", "\xC0\xC7",           // 이 가 은 는 의
+    "\xBF\xA1", "\xBF\xCD", "\xB0\xFA", "\xB5\xB5",                       // 에 와 과 도
+};
+
+static std::wstring TranslateOrDecode(const char* s, int len);
+
+// Sentences the exe builds at run time: fixed head + name(s) + particle + fixed tail.
+// Each piece is in the dictionary on its own, but the joined line never is, and the
+// token fallback used to print the untranslated parts as GBK mojibake.
+struct ComposeRule {
+    const char* head;        // CP949
+    const char* tail;        // CP949
+    bool list;               // middle is "A, B, C"
+    int particles;           // how many of kKrParticles may end the middle (0 = none)
+    const wchar_t* pre;
+    const wchar_t* post;
+};
+static const ComposeRule kComposeRules[] = {
+    // 0x004844FB: "오늘은 " + 재료 목록 + (으)로 + " 만든 요리예요!" (Remian's cooking)
+    { "\xBF\xC0\xB4\xC3\xC0\xBA ", " \xB8\xB8\xB5\xE7 \xBF\xE4\xB8\xAE\xBF\xB9\xBF\xE4!", true, 2, L"今天是用", L"做的料理！" },
+    { "\xBF\xC0\xB4\xC3\xC0\xBA ", " \xB8\xB8\xB5\xE7 \xBF\xE4\xB8\xAE\xBF\xB9\xBF\xE4.", true, 2, L"今天是用", L"做的料理。" },
+    // 0x004ED156: "무기를 " + 무기 + (으)로 + " 바꿨습니다."
+    { "\xB9\xAB\xB1\xE2\xB8\xA6 ", " \xB9\xD9\xB2\xE5\xBD\xC0\xB4\xCF\xB4\xD9.", false, 2, L"武器换成了", L"" },
+    // 0x0047A9BE / 0x0047C7A9: 품목 + 을/를 + " 구입하겠습니까?" / " 파시겠습니까?"
+    { "", " \xB1\xB8\xC0\xD4\xC7\xCF\xB0\xDA\xBD\xC0\xB4\xCF\xB1\xEE?", false, 4, L"要购买", L"吗？" },
+    { "", " \xC6\xC4\xBD\xC3\xB0\xDA\xBD\xC0\xB4\xCF\xB1\xEE?", false, 4, L"要出售", L"吗？" },
+    // 0x004EC527: 아이템 + 을/를 + " 사용하였습니다."
+    { "", " \xBB\xE7\xBF\xEB\xC7\xCF\xBF\xB4\xBD\xC0\xB4\xCF\xB4\xD9.", false, 4, L"使用了", L"" },
+    // 0x00502232: 금액 + "GP를 얻었습니다"
+    { "", "GP\xB8\xA6 \xBE\xF2\xBE\xFA\xBD\xC0\xB4\xCF\xB4\xD9", false, 0, L"获得了", L"GP" },
+};
+
+static bool TranslateComposite(const std::string& key, std::wstring& out) {
+    for (const auto& r : kComposeRules) {
+        size_t hl = strlen(r.head);
+        size_t tl = strlen(r.tail);
+        if (key.size() <= hl + tl) continue;
+        if (key.compare(0, hl, r.head) != 0) continue;
+        if (!DbcsEndsWith(key, r.tail)) continue;
+        std::string mid = key.substr(hl, key.size() - hl - tl);
+        for (int k = 0; k < r.particles; ++k) {
+            if (DbcsEndsWith(mid, kKrParticles[k])) {
+                mid.resize(mid.size() - strlen(kKrParticles[k]));
+                break;
+            }
+        }
+        while (!mid.empty() && mid.back() == ' ') mid.pop_back();
+        if (mid.empty()) continue;
+
+        std::wstring midW;
+        if (r.list) {
+            size_t pos = 0;
+            while (pos <= mid.size()) {
+                size_t comma = DbcsFind(mid, ',', pos);
+                if (comma == std::string::npos) comma = mid.size();
+                size_t a = pos;
+                while (a < comma && mid[a] == ' ') ++a;
+                if (comma > a) {
+                    if (!midW.empty()) midW += L"、";
+                    midW += TranslateOrDecode(mid.data() + a, static_cast<int>(comma - a));
+                }
+                pos = comma + 1;
+            }
+        } else {
+            midW = TranslateOrDecode(mid.data(), static_cast<int>(mid.size()));
+        }
+        out = std::wstring(r.pre) + midW + r.post;
+        return true;
+    }
+    return false;
+}
+
+// Unknown "<name><particle>" token: translate the name and drop the particle
+static bool LookupWithoutParticle(const std::string& tok, std::wstring& out) {
+    for (const char* p : kKrParticles) {
+        if (DbcsEndsWith(tok, p) && LookupUiExactOrTrim(tok.substr(0, tok.size() - strlen(p)), out)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static std::wstring TranslateOrDecode(const char* s, int len) {
     if (!s || len <= 0) return {};
     if (!g_uiMap.empty()) {
         std::string key(s, static_cast<size_t>(len));
         std::wstring hit;
         if (LookupUiExactOrTrim(key, hit)) return hit;
+        if (TranslateComposite(key, hit)) return hit;
 
         // Numbered list prefix: "1. ..." .. "9. ..." (Save/Load slots!)
         if (key.size() >= 4 && key[0] >= '0' && key[0] <= '9' && key[1] == '.' && key[2] == ' ') {
@@ -194,7 +305,7 @@ static std::wstring TranslateOrDecode(const char* s, int len) {
 
         // Bracketed prefix: "[카미암 공주] 레미앙" (Status screen!)
         if (key.size() >= 4 && key[0] == '[') {
-            size_t rb = key.find(']');
+            size_t rb = DbcsFind(key, ']', 1);
             if (rb != std::string::npos && rb > 1) {
                 std::wstring inside = TranslateOrDecode(key.data() + 1, static_cast<int>(rb - 1));
                 std::wstring after;
@@ -299,8 +410,10 @@ static std::wstring TranslateOrDecode(const char* s, int len) {
                     continue;
                 }
                 size_t end = pos;
-                while (end < key.size() && !isHardDelim(static_cast<unsigned char>(key[end]))) {
-                    ++end;
+                while (end < key.size()) {
+                    size_t cl = DbcsCharLen(key, end);
+                    if (cl == 1 && isHardDelim(static_cast<unsigned char>(key[end]))) break;
+                    end += cl;
                 }
                 size_t trimmedEnd = end;
                 while (trimmedEnd > pos && key[trimmedEnd - 1] == ' ') {
@@ -321,7 +434,7 @@ static std::wstring TranslateOrDecode(const char* s, int len) {
                             if (nextSp == std::string::npos) nextSp = phrase.size();
                             std::string tok = phrase.substr(tpos, nextSp - tpos);
                             std::wstring tokW;
-                            if (LookupUiExactOrTrim(tok, tokW)) {
+                            if (LookupUiExactOrTrim(tok, tokW) || LookupWithoutParticle(tok, tokW)) {
                                 out += tokW;
                             } else {
                                 out += DecodeToWide(936, tok.data(), static_cast<int>(tok.size()));
@@ -342,17 +455,30 @@ static std::wstring TranslateOrDecode(const char* s, int len) {
 }
 
 // ============================================================================
-// Local CD3 BGM Player (replaces MCI CD-Audio at PlayBGM 0x00478A70)
+// Local CD3 BGM Player (replaces MCI CD-Audio at PlayBGM 0x00513214)
 // ============================================================================
-static void __stdcall HandlePlayBGM(int track) {
-    if (track <= 0) {
-        if (g_currentBgmTrack > 0) {
-            mciSendStringW(L"stop gloria_bgm", nullptr, 0, nullptr);
-            mciSendStringW(L"close gloria_bgm", nullptr, 0, nullptr);
-            g_currentBgmTrack = 0;
-        }
-        return;
+static int g_requestedBgmTrack = 0;   // last track the engine asked for (kept while BGM option is off)
+
+// Option/config record. [0x00541BEC] is an initialized DATA cell holding its address
+// (0x0055B064 in 4.0.3), so read through it instead of hard-coding the BSS address.
+static volatile BYTE* GameConfig() {
+    return *reinterpret_cast<volatile BYTE* const*>(0x00541BEC);
+}
+
+static bool IsBgmOptionEnabled() {
+    // cfg+0x0F = Option "배경음악" (1 = on). Original PlayBGM returns early when 0.
+    return GameConfig()[0x0F] != 0;
+}
+
+static void StopLocalBgm() {
+    if (g_currentBgmTrack > 0) {
+        mciSendStringW(L"stop gloria_bgm", nullptr, 0, nullptr);
+        mciSendStringW(L"close gloria_bgm", nullptr, 0, nullptr);
     }
+    g_currentBgmTrack = 0;
+}
+
+static void StartLocalBgm(int track) {
     if (track == g_currentBgmTrack) return;
 
     int cdTrack = track + 1; // Original engine maps play CD(N) -> Track N+1
@@ -361,19 +487,33 @@ static void __stdcall HandlePlayBGM(int track) {
     if (GetFileAttributesW(filePath) == INVALID_FILE_ATTRIBUTES) {
         swprintf_s(filePath, L"%s\\music\\track%02d.wav", g_exeDir, cdTrack);
         if (GetFileAttributesW(filePath) == INVALID_FILE_ATTRIBUTES) {
+            StopLocalBgm();
             return;
         }
     }
 
-    mciSendStringW(L"stop gloria_bgm", nullptr, 0, nullptr);
-    mciSendStringW(L"close gloria_bgm", nullptr, 0, nullptr);
-
+    StopLocalBgm();
     wchar_t cmd[MAX_PATH + 96] = {};
     swprintf_s(cmd, L"open \"%s\" type mpegvideo alias gloria_bgm", filePath);
     if (mciSendStringW(cmd, nullptr, 0, nullptr) == 0) {
         mciSendStringW(L"play gloria_bgm repeat", nullptr, 0, nullptr);
         g_currentBgmTrack = track;
     }
+}
+
+static void __stdcall HandlePlayBGM(int track) {
+    // Original: track outside 1..27 only stops the current CD track (PlayBGM(0) = stop).
+    if (track <= 0 || track > 27) {
+        g_requestedBgmTrack = 0;
+        StopLocalBgm();
+        return;
+    }
+    g_requestedBgmTrack = track;
+    if (!IsBgmOptionEnabled()) {
+        StopLocalBgm();
+        return;
+    }
+    StartLocalBgm(track);
 }
 
 static __declspec(naked) void Trampoline_PlayBGM() {
@@ -386,17 +526,49 @@ static __declspec(naked) void Trampoline_PlayBGM() {
     }
 }
 
+// TMediaPlayer.Pause / Resume are only used by the BGM option toggles (option menu,
+// in-game system menu, save-game load). Without a CD the player is never opened, so the
+// original Pause raises EMCIDeviceError("not open") and aborts the caller (e.g. loading
+// a save made with BGM off). Redirect both to the local BGM player.
+static void __stdcall HandleBgmPause() {
+    StopLocalBgm();
+}
+
+static void __stdcall HandleBgmResume() {
+    if (g_requestedBgmTrack > 0 && IsBgmOptionEnabled()) {
+        StartLocalBgm(g_requestedBgmTrack);
+    }
+}
+
+static __declspec(naked) void Trampoline_MediaPause() {
+    __asm {
+        pushad
+        call HandleBgmPause
+        popad
+        ret
+    }
+}
+
+static __declspec(naked) void Trampoline_MediaResume() {
+    __asm {
+        pushad
+        call HandleBgmResume
+        popad
+        ret
+    }
+}
+
 // ============================================================================
 // Option menu loop hook: stay in Option menu after changing a setting
 // instead of bouncing back to the Main Menu (exit only on ESC / cancel = 0)
 // ============================================================================
 static int   g_lastOptionChoice = 0;
 static DWORD g_optRetAddr       = 0;
-static DWORD g_fnShowMenu       = 0x0051EAE0;
+static DWORD g_fnShowMenu       = 0x0050464C;
 
 static __declspec(naked) void Trampoline_OptionMenuChoice() {
-    // Replaces `call 0x0051EAE0` at 0x0051FC22 (1 stack arg already pushed by caller!)
-    // MUST preserve ALL callee-saved registers (EBX, ESI, EDI, EBP) because 0x0051FC14 has no prologue!
+    // Replaces `call 0x0050464C` at 0x0050578E (1 stack arg already pushed by caller!)
+    // MUST preserve ALL callee-saved registers (EBX, ESI, EDI, EBP) because 0x00505780 has no prologue!
     __asm {
         pop g_optRetAddr
         call dword ptr [g_fnShowMenu]
@@ -406,8 +578,8 @@ static __declspec(naked) void Trampoline_OptionMenuChoice() {
 }
 
 static void __stdcall LoopShowOptionMenu() {
-    auto fnShowOpt = reinterpret_cast<void(__cdecl*)()>(0x0051FC14);
-    auto fnSaveOpt = reinterpret_cast<void(__cdecl*)()>(0x0051E87C);
+    auto fnShowOpt = reinterpret_cast<void(__cdecl*)()>(0x00505780);
+    auto fnSaveOpt = reinterpret_cast<void(__cdecl*)()>(0x005043E8);
     do {
         g_lastOptionChoice = 0;
         fnShowOpt();
@@ -428,17 +600,18 @@ static __declspec(naked) void Trampoline_LoopOptionMenu() {
 
 // ============================================================================
 // Fix original engine bug: saving while in-game dumps live runtime game-mode
-// [0x0054ADB1] = 2 into savedata\Option.set. On next launch, LoadOption() at
-// 0x0052043C loads [0x0054ADB1] = 2 right after the two intro logos, jumping
-// straight into the uninitialized in-game loop (0x0048E6EF / 0x0048BFB0 crash)
+// game mode (cfg+0x11) = 2 into savedata\Option.set. On next launch, LoadOption() at
+// 0x00505FA8 loads mode 2 right after the two intro logos, jumping
+// straight into the uninitialized in-game loop (0x0047F8A3 / 0x0047D164 crash)
 // instead of showing the Main Menu!
 // ============================================================================
 static void __stdcall SafeLoadOption() {
-    auto fnLoadOpt = reinterpret_cast<void(__cdecl*)()>(0x0051E970);
+    auto fnLoadOpt = reinterpret_cast<void(__cdecl*)()>(0x005044DC);
     fnLoadOpt();
-    *reinterpret_cast<BYTE*>(0x0054ADB1) = 0; // Restore Title / Main Menu mode
-    *reinterpret_cast<BYTE*>(0x0054ADA3) = 0; // Keep GDI Chinese font enabled
-    *reinterpret_cast<BYTE*>(0x0054ADA6) = 1; // Keep No-CD flag enabled
+    volatile BYTE* cfg = GameConfig();
+    cfg[0x11] = 0; // Restore Title / Main Menu mode
+    cfg[0x03] = 0; // Keep GDI Chinese font enabled
+    cfg[0x06] = 1; // Keep No-CD flag enabled
 }
 
 static __declspec(naked) void Trampoline_SafeLoadOption() {
@@ -452,12 +625,12 @@ static __declspec(naked) void Trampoline_SafeLoadOption() {
 
 // ============================================================================
 // Center-align all TMenu items (Pause, System, Option, Submenu, Camp menus)
-// Hooks `call 0x0051D00C` inside TMenu item renderer 0x0051D524 (at 0x0051D58B)
+// Hooks `call 0x00502B78` inside TMenu item renderer 0x00503090 (at 0x005030F7)
 // ============================================================================
 static int   g_menuCenterX = 0;
 static bool  g_inMenuDraw  = false;
 static DWORD g_menuDrawRet = 0;
-static DWORD g_fnDrawLarge = 0x0051D00C;
+static DWORD g_fnDrawLarge = 0x00502B78;
 
 static void __stdcall SetupMenuCenterFromEbp(DWORD callerEbp) {
     const BYTE* menu = *reinterpret_cast<const BYTE* const*>(callerEbp - 0x0C);
@@ -596,7 +769,9 @@ static BOOL WINAPI Hook_ExtTextOutA(
         SetTextColor(hdc, origCol);
         SetBkMode(hdc, oldBk);
     }
-    return ExtTextOutW(hdc, x, y, options, lprect, w.data(), static_cast<UINT>(w.size()), lpDx);
+    // lpDx holds one advance per ANSI *byte*; it does not match the UTF-16 (possibly translated) text.
+    (void)lpDx;
+    return ExtTextOutW(hdc, x, y, options & ~ETO_PDY, lprect, w.data(), static_cast<UINT>(w.size()), nullptr);
 }
 
 static BOOL WINAPI Hook_GetTextExtentPoint32A(HDC hdc, LPCSTR lpString, int c, LPSIZE psizl) {
@@ -672,9 +847,423 @@ typedef BOOL (WINAPI *PFN_GloriaUnmapCursorPos)(int*, int*);
 static PFN_GloriaMapCursorPos   g_mapCursorPos   = nullptr;
 static PFN_GloriaUnmapCursorPos g_unmapCursorPos = nullptr;
 
+// ----------------------------------------------------------------------------
+// Keyboard mode: the engine draws its own pointer sprite at the cursor position
+// (system cursor is hidden by ShowCursor(FALSE) at 0x00514BAF). While the player
+// uses the keyboard that sprite is skipped; any real mouse movement or click
+// brings it back.
+// ----------------------------------------------------------------------------
+static volatile bool g_kbMode = false;
+static POINT g_kbAnchor   = {};                  // real screen position when keyboard mode began
+static POINT g_lastGamePt = { -10000, -10000 };  // last cursor position handed to the game
+
+static void EnterKeyboardMode() {
+    POINT pt;
+    if (GetCursorPos(&pt)) {
+        g_kbAnchor = pt;
+        g_kbMode = true;
+    }
+}
+
+// Called with the sprite position the engine passes to its blitters (map coordinates)
+static BOOL __stdcall ShouldHideCursorSprite(int x, int y) {
+    if (!g_kbMode) return FALSE;
+    // Camera X/Y; 0x00541C50 / 0x00541BC8 are DATA cells pointing at them
+    int sx = x - **reinterpret_cast<volatile int* const*>(0x00541C50);
+    int sy = y - **reinterpret_cast<volatile int* const*>(0x00541BC8);
+    return (sx == g_lastGamePt.x && sy == g_lastGamePt.y) ? TRUE : FALSE;
+}
+
+// 0x0050B7A4 DrawSprite(x=eax, y=edx, sprite=ecx): register args, plain ret
+static __declspec(naked) void Trampoline_DrawSprite() {
+    __asm {
+        pushad
+        push edx
+        push eax
+        call ShouldHideCursorSprite
+        test eax, eax
+        popad
+        jnz skip_sprite
+        push ebp
+        mov ebp, esp
+        add esp, -0x18
+        push 0x0050B7AA
+        ret
+    skip_sprite:
+        ret
+    }
+}
+
+// 0x0050B358 DrawSpriteEx(x=eax, y=edx, ecx, 2 stack args): ret 8
+static __declspec(naked) void Trampoline_DrawSpriteEx() {
+    __asm {
+        pushad
+        push edx
+        push eax
+        call ShouldHideCursorSprite
+        test eax, eax
+        popad
+        jnz skip_sprite_ex
+        push ebp
+        mov ebp, esp
+        add esp, -0x1C
+        push 0x0050B35E
+        ret
+    skip_sprite_ex:
+        ret 8
+    }
+}
+
+// ----------------------------------------------------------------------------
+// ESC closes the status / inventory screens. Those screens run a modal loop
+// (0x00470708, state byte [obj+0xCD8], obj = [0x005443A4]) whose only way out is
+// clicking the EXIT button. ESC is turned into one synthetic click on that button:
+// the next cursor read returns the button centre and the next LBUTTON poll
+// (0x0047CECC -> GetAsyncKeyState) reports a fresh press.
+// ----------------------------------------------------------------------------
+static volatile DWORD g_menuLoopTick = 0;   // last time the modal loop read the cursor
+static volatile int   g_escPhase     = 0;   // 0 idle, 1 armed, 2 cursor delivered
+static DWORD g_escTick    = 0;
+static POINT g_escClickPt = {};
+
+static void __stdcall MarkMenuLoop() { g_menuLoopTick = GetTickCount(); }
+
+// 0x0047075D: call 0x0050937C (read cursor) inside the modal loop
+static __declspec(naked) void Trampoline_MenuLoopCursor() {
+    __asm {
+        pushad
+        call MarkMenuLoop
+        popad
+        push 0x0050937C
+        ret
+    }
+}
+
+static bool ArmEscExitClick() {
+    if (GetTickCount() - g_menuLoopTick > 250) return false;
+    const BYTE* obj = *reinterpret_cast<const BYTE* const*>(0x005443A4);
+    if (!obj) return false;
+    BYTE st = obj[0xCD8];
+    int cx, cy;
+    if (st == 6) {
+        // Status screen: button 2 (EXIT), Bounds(x, y, w, h) at 0x0054ABE4
+        const int* b = reinterpret_cast<const int*>(0x0054ABE4);
+        if (b[2] <= 0 || b[3] <= 0) return false;
+        cx = b[0] + b[2] / 2;
+        cy = b[1] + b[3] / 2;
+    } else if (st == 4 || st == 12) {
+        // Character screens: id -1 (EXIT), Rect(l, t, r, b) at 0x0054AA3C
+        const int* r = reinterpret_cast<const int*>(0x0054AA3C);
+        if (r[2] <= r[0] || r[3] <= r[1]) return false;
+        cx = (r[0] + r[2]) / 2;
+        cy = (r[1] + r[3]) / 2;
+    } else {
+        return false;
+    }
+    if (cx < 0 || cx >= 640 || cy < 0 || cy >= 480) return false;
+    g_escClickPt.x = cx;
+    g_escClickPt.y = cy;
+    g_escTick  = GetTickCount();
+    g_escPhase = 1;
+    LogMsg("ESC -> exit click (state %u) at %d,%d", st, cx, cy);
+    return true;
+}
+
+static SHORT WINAPI Hook_GetAsyncKeyState(int vKey) {
+    if (g_escPhase != 0 && GetTickCount() - g_escTick > 500) g_escPhase = 0;
+    if (vKey == VK_LBUTTON && g_escPhase == 2) {
+        g_escPhase = 0;
+        return static_cast<SHORT>(0x8001);
+    }
+    return GetAsyncKeyState(vKey);
+}
+
+// ----------------------------------------------------------------------------
+// Field clicks: the engine maps the cursor to the floor tile under it
+// (0x0047EDC4 PixelToTile at 0x004AC47E) and only reacts to characters standing
+// on that tile (plus a few tiles below it). Clicks are resolved against the
+// character sprites drawn in the last frame instead: a click on any opaque pixel
+// of a character selects that character's tile; a click that misses every
+// character never starts a conversation, even on the floor at its feet.
+// ----------------------------------------------------------------------------
+struct CharDraw {
+    const BYTE* chr;
+    const WORD* data;     // sprite {w, h, pixels}
+    int x0, y0;           // map coordinates of the sprite's top-left pixel
+    DWORD tick, seq;
+};
+static const int kMaxCharDraws = 96;
+static CharDraw g_charDraws[kMaxCharDraws];
+static int   g_charDrawCount = 0;
+static DWORD g_charDrawSeq   = 0;
+static DWORD g_charDrawTick  = 0;
+static volatile bool g_clickNoChar = false;   // last field click missed every character
+
+static int CharFrameIndex(const BYTE* chr) {
+    int r;
+    __asm {
+        mov eax, chr
+        mov ecx, 0x00480340
+        call ecx
+        mov r, eax
+    }
+    return r & 0xFFFF;
+}
+
+// Mirrors the body sprite placement of 0x004804C0 (eax = character, edx = &point)
+static void __stdcall RecordCharDraw(const BYTE* chr, const int* pt) {
+    if (!chr || !pt) return;
+    const BYTE* g = *reinterpret_cast<const BYTE* const*>(0x00551610);
+    if (!g) return;
+    int idx = CharFrameIndex(chr);
+    const BYTE* spr = *reinterpret_cast<const BYTE* const*>(g + 0x9F4 + idx * 4);
+    if (!spr) return;
+    const WORD* data = *reinterpret_cast<const WORD* const*>(spr + 0xC);
+    if (!data || data[0] == 0 || data[1] == 0) return;
+    int w = *reinterpret_cast<const WORD*>(spr + 4);
+    int h = *reinterpret_cast<const WORD*>(spr + 6);
+    DWORD now = GetTickCount();
+    CharDraw* d = nullptr;
+    for (int i = 0; i < g_charDrawCount; ++i) {
+        if (g_charDraws[i].chr == chr) { d = &g_charDraws[i]; break; }
+    }
+    if (!d) {
+        if (g_charDrawCount < kMaxCharDraws) {
+            d = &g_charDraws[g_charDrawCount++];
+        } else {
+            d = &g_charDraws[0];
+            for (int i = 1; i < kMaxCharDraws; ++i) {
+                if (g_charDraws[i].tick < d->tick) d = &g_charDraws[i];
+            }
+        }
+    }
+    d->chr  = chr;
+    d->data = data;
+    d->x0   = pt[0] + *reinterpret_cast<const int*>(chr + 0x1C) - w / 2;
+    d->y0   = pt[1] + *reinterpret_cast<const int*>(chr + 0x20) - h -
+              *reinterpret_cast<const int*>(chr + 0x24);
+    d->tick = now;
+    d->seq  = ++g_charDrawSeq;
+    g_charDrawTick = now;
+}
+
+// Field render loop: call 0x004804C0 (draw character)
+static __declspec(naked) void Trampoline_DrawCharacter() {
+    __asm {
+        pushad
+        push edx
+        push eax
+        call RecordCharDraw
+        popad
+        push 0x004804C0
+        ret
+    }
+}
+
+static bool SpriteOpaqueNear(const CharDraw& d, int wx, int wy, WORD key) {
+    int w = d.data[0], h = d.data[1];
+    const WORD* pix = d.data + 2;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            int lx = wx + dx - d.x0, ly = wy + dy - d.y0;
+            if (lx < 0 || ly < 0 || lx >= w || ly >= h) continue;
+            WORD p = pix[ly * w + lx];
+            if (p != key && p != 0) return true;
+        }
+    }
+    return false;
+}
+
+static int MapCharLayer(const BYTE* map, int tx, int ty) {
+    int w = *reinterpret_cast<const int*>(map + 0x174);
+    int h = *reinterpret_cast<const int*>(map + 0x178);
+    if (tx < 0 || ty < 0 || tx >= w || ty >= h) return 0;
+    const BYTE* cells = *reinterpret_cast<const BYTE* const*>(map + 4);
+    if (!cells) return 0;
+    return cells[(ty * w + tx) * 10 + 9];
+}
+
+static void PixelToTile(const BYTE* map, const int* pt, int* out) {
+    __asm {
+        mov eax, map
+        mov edx, pt
+        mov ecx, out
+        mov esi, 0x0047EDC4
+        call esi
+    }
+}
+
+static void __stdcall FieldPickTile(BYTE* const* pObj, const BYTE* map, const int* worldPt, int* outTile) {
+    PixelToTile(map, worldPt, outTile);
+    g_clickNoChar = false;
+    if (!map || !pObj || !*pObj) return;
+    DWORD now = GetTickCount();
+    if (g_charDrawCount == 0 || now - g_charDrawTick > 300) return;   // no field frame: engine default
+
+    const BYTE* obj = *pObj;
+    int idx = *reinterpret_cast<const int*>(obj + 0x1F8);
+    const BYTE* player = (idx >= 0 && idx < 16)
+        ? *reinterpret_cast<const BYTE* const*>(obj + 0x242C + idx * 4) : nullptr;
+    const BYTE* form = **reinterpret_cast<const BYTE* const* const*>(0x00541ADC);
+    WORD key = form ? *reinterpret_cast<const WORD*>(form + 0x2E6) : 0;
+
+    // Topmost character (latest draw of the last frame) with an opaque pixel under the cursor
+    const CharDraw* best = nullptr;
+    for (int i = 0; i < g_charDrawCount; ++i) {
+        const CharDraw& d = g_charDraws[i];
+        if (g_charDrawTick - d.tick > 150 || d.chr == player) continue;
+        if (best && d.seq < best->seq) continue;
+        if (SpriteOpaqueNear(d, worldPt[0], worldPt[1], key)) best = &d;
+    }
+    if (best) {
+        int tx = *reinterpret_cast<const int*>(best->chr + 0x14);
+        int ty = *reinterpret_cast<const int*>(best->chr + 0x18);
+        if (MapCharLayer(map, tx, ty) != 0) {
+            outTile[0] = tx;
+            outTile[1] = ty;
+        }
+        // A walking character can be between tiles (layer 2 not yet on its tile):
+        // still a hit, so the engine's own snap handles it instead of a floor click.
+        return;
+    }
+
+    // Missed every character: plain floor click
+    g_clickNoChar = true;
+    int c = MapCharLayer(map, outTile[0], outTile[1]);
+    bool own = player && outTile[0] == *reinterpret_cast<const int*>(player + 0x14) &&
+                         outTile[1] == *reinterpret_cast<const int*>(player + 0x18);
+    if (c == 0 || own) return;
+    // The floor under the cursor belongs to a character's tile: use the nearest free tile
+    static const int off[][2] = { {0,12},{-16,0},{16,0},{0,-12},{-16,12},{16,12},{-16,-12},{16,-12},
+                                  {0,24},{-32,0},{32,0},{0,-24} };
+    for (const auto& o : off) {
+        int p[2] = { worldPt[0] + o[0], worldPt[1] + o[1] };
+        int t[2];
+        PixelToTile(map, p, t);
+        if (MapCharLayer(map, t[0], t[1]) == 0) {
+            outTile[0] = t[0];
+            outTile[1] = t[1];
+            return;
+        }
+    }
+}
+
+// 0x004AC47E: call 0x0047EDC4 (eax = map, edx = &worldPt, ecx = &outTile), ebx -> field object
+static __declspec(naked) void Trampoline_FieldPickTile() {
+    __asm {
+        pushad
+        push ecx
+        push edx
+        push eax
+        push ebx
+        call FieldPickTile
+        popad
+        ret
+    }
+}
+
+// Map cell value of a layer (0x0047D144: eax = map, dl = layer, ecx = x, [esp] = y)
+static int MapLayer(const BYTE* map, int layer, int tx, int ty) {
+    int r;
+    __asm {
+        push ty
+        mov eax, map
+        mov edx, layer
+        mov ecx, tx
+        mov esi, 0x0047D144
+        call esi
+        movsx eax, ax
+        mov r, eax
+    }
+    return r;
+}
+
+// 0x0047D978: layer-0 value is a building/object tile with a hover description
+static bool IsObjectTile(int v) {
+    bool r;
+    __asm {
+        mov edx, v
+        mov esi, 0x0047D978
+        call esi
+        mov r, al
+    }
+    return r;
+}
+
+// The engine's per-frame snap (0x004AC625..0x004AC889) moves the cursor tile onto a
+// character or a building tile just below it, which is what makes hovering the upper
+// part of a building show its description. After a character miss only the
+// building part is kept, so hovering a building still works and the floor next to
+// a character still never selects it.
+static void __stdcall SnapToObjectTile(int* tile) {
+    const BYTE* g = *reinterpret_cast<const BYTE* const*>(0x00551610);
+    const BYTE* st = *reinterpret_cast<const BYTE* const*>(0x005419EC);
+    if (!g || !tile || (st && (st[2] & 4))) return;
+    const BYTE* map = *reinterpret_cast<const BYTE* const*>(g + 0x9D8);
+    if (!map) return;
+    int x = tile[0], y = tile[1];
+    if (MapLayer(map, 2, x, y) != 0 || IsObjectTile(MapLayer(map, 0, x, y))) return;
+    static const int off[][2] = { {-1,0}, {0,1}, {-1,2}, {-2,1}, {-1,1}, {-2,2} };
+    for (const auto& o : off) {
+        if (IsObjectTile(MapLayer(map, 0, x + o[0], y + o[1]))) {
+            tile[0] = x + o[0];
+            tile[1] = y + o[1];
+            return;
+        }
+    }
+}
+
+// 0x004AC618: call 0x0047CEF8 (nonzero skips the snap). After a character miss the
+// original snap is skipped and only the building part of it runs.
+static __declspec(naked) void Trampoline_ClickSnapGate() {
+    __asm {
+        cmp byte ptr g_clickNoChar, 0
+        je orig_gate
+        mov eax, 0x0047CEF8
+        call eax
+        test al, al
+        jnz gate_done
+        pushad
+        lea eax, [ebp - 0x20]
+        push eax
+        call SnapToObjectTile
+        popad
+        mov al, 1
+    gate_done:
+        ret
+    orig_gate:
+        push 0x0047CEF8
+        ret
+    }
+}
+
+// 0x004ADA05: call 0x0047D144 (layer 2 at the player's next step). A single click
+// that missed every character does not walk into (and talk to) an adjacent character.
+static __declspec(naked) void Trampoline_StepBumpGate() {
+    __asm {
+        push dword ptr [esp + 4]
+        call step_orig
+        test ax, ax
+        jz step_done
+        cmp byte ptr g_clickNoChar, 0
+        je step_done
+        add esp, 8
+        push 0x004ADBE3
+        ret
+    step_done:
+        ret 4
+    step_orig:
+        push 0x0047D144
+        ret
+    }
+}
+
 static BOOL WINAPI Hook_GetCursorPos(LPPOINT lpPoint) {
     BOOL ok = GetCursorPos(lpPoint);
     if (!ok || !lpPoint) return ok;
+    if (g_kbMode && (abs(lpPoint->x - g_kbAnchor.x) > 2 || abs(lpPoint->y - g_kbAnchor.y) > 2)) {
+        g_kbMode = false;
+    }
     if (!g_mapCursorPos) {
         HMODULE hDd = GetModuleHandleA("ddraw.dll");
         if (hDd) {
@@ -685,6 +1274,16 @@ static BOOL WINAPI Hook_GetCursorPos(LPPOINT lpPoint) {
     if (g_mapCursorPos) {
         g_mapCursorPos(lpPoint);
     }
+    if (g_escPhase != 0) {
+        if (GetTickCount() - g_escTick > 500) {
+            g_escPhase = 0;
+        } else {
+            *lpPoint = g_escClickPt;
+            g_escPhase = 2;
+            return TRUE;
+        }
+    }
+    g_lastGamePt = *lpPoint;
     return TRUE;
 }
 
@@ -701,7 +1300,13 @@ static BOOL WINAPI Hook_SetCursorPos(int X, int Y) {
             return TRUE; // Window not focused or not ready: safe no-op
         }
     }
-    return SetCursorPos(X, Y);
+    BOOL ok = SetCursorPos(X, Y);
+    // The engine moves the cursor itself for keyboard menu navigation: not a mouse move
+    if (ok && g_kbMode) {
+        g_kbAnchor.x = X;
+        g_kbAnchor.y = Y;
+    }
+    return ok;
 }
 
 // Resolve CP949 audio path across ALL Windows locales (ko-KR / zh-CN / ja-JP / en-US):
@@ -753,6 +1358,24 @@ static VOID WINAPI Hook_Sleep(DWORD dwMilliseconds) {
 static BOOL WINAPI Hook_PeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg) {
     g_lastPumpTick = GetTickCount();
     BOOL ok = PeekMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
+    if (ok && lpMsg && (wRemoveMsg & PM_REMOVE) != 0) {
+        switch (lpMsg->message) {
+        case WM_KEYDOWN:
+            EnterKeyboardMode();
+            if (lpMsg->wParam == VK_ESCAPE && ArmEscExitClick()) {
+                lpMsg->message = WM_NULL;   // keep the engine from seeing the ESC itself
+            }
+            break;
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+        case WM_MOUSEWHEEL:
+            g_kbMode = false;
+            break;
+        default:
+            break;
+        }
+    }
     if (ok && lpMsg && (wRemoveMsg & PM_REMOVE) != 0 && g_lastSndWasVoice) {
         bool isSkipInput = (lpMsg->message == WM_LBUTTONDOWN) ||
                            (lpMsg->message == WM_KEYDOWN && (lpMsg->wParam == VK_SPACE || lpMsg->wParam == VK_RETURN));
@@ -818,78 +1441,146 @@ struct BytePatch {
 };
 
 static bool ApplyVerifiedPatches() {
-    static const BYTE exp_mciopen[] = { 0x75, 0x17 };             // 0x004663CF: TMediaPlayer.CheckIfOpen
+    static const BYTE exp_mciopen[] = { 0x75, 0x17 };             // 0x00452107: TMediaPlayer.CheckIfOpen
     static const BYTE rep_mciopen[] = { 0xEB, 0x17 };
 
-    static const BYTE exp_findcd[]  = { 0x55, 0x8B, 0xEC };       // 0x004788EC: FindCDDrive
+    static const BYTE exp_findcd[]  = { 0x55, 0x8B, 0xEC };       // 0x00513124: FindCDDrive
     static const BYTE rep_findcd[]  = { 0x33, 0xC0, 0xC3 };
 
-    static const BYTE exp_playbgm[] = { 0x53, 0x56, 0x83, 0xC4, 0xE8 }; // 0x00478A70: PlayBGM
+    static const BYTE exp_playbgm[] = { 0x55, 0x8B, 0xEC, 0x83, 0xC4 }; // 0x00513214: PlayBGM
     BYTE rep_playbgm[5] = { 0xE9, 0, 0, 0, 0 };
-    DWORD relBgm = reinterpret_cast<DWORD>(&Trampoline_PlayBGM) - (0x00478A70 + 5);
+    DWORD relBgm = reinterpret_cast<DWORD>(&Trampoline_PlayBGM) - (0x00513214 + 5);
     memcpy(rep_playbgm + 1, &relBgm, 4);
 
-    static const BYTE exp_avi[]     = { 0x55, 0x8B, 0xEC };       // 0x00478CEC: PlayOpeningAVI
+    static const BYTE exp_mpause[]  = { 0x53, 0x8B, 0xD8, 0x80, 0xBB }; // 0x004527B0: TMediaPlayer.Pause
+    BYTE rep_mpause[5] = { 0xE9, 0, 0, 0, 0 };
+    DWORD relPause = reinterpret_cast<DWORD>(&Trampoline_MediaPause) - (0x004527B0 + 5);
+    memcpy(rep_mpause + 1, &relPause, 4);
+
+    static const BYTE exp_mresume[] = { 0x53, 0x56, 0x51, 0x8B, 0xD8 }; // 0x00452890: TMediaPlayer.Resume
+    BYTE rep_mresume[5] = { 0xE9, 0, 0, 0, 0 };
+    DWORD relResume = reinterpret_cast<DWORD>(&Trampoline_MediaResume) - (0x00452890 + 5);
+    memcpy(rep_mresume + 1, &relResume, 4);
+
+    static const BYTE exp_avi[]     = { 0x55, 0x8B, 0xEC };       // 0x00513528: PlayOpeningAVI
     static const BYTE rep_avi[]     = { 0xC3, 0x90, 0x90 };
 
-    static const BYTE exp_notify[]  = { 0x53, 0x56, 0x8B };       // 0x00478E6C: MediaPlayerNotify
+    static const BYTE exp_notify[]  = { 0x53, 0x56, 0x8B };       // 0x0051368C: MediaPlayerNotify
     static const BYTE rep_notify[]  = { 0xC3, 0x90, 0x90 };
 
-    static const BYTE exp_deact[]   = { 0x75, 0x0C };             // 0x0047C1FE: FormDeactivate
-    static const BYTE rep_deact[]   = { 0xEB, 0x0C };
+    static const BYTE exp_deact[]   = { 0x75, 0x08 };             // 0x00516A52: FormDeactivate
+    static const BYTE rep_deact[]   = { 0xEB, 0x08 };
 
-    static const BYTE exp_altkey[]  = { 0x75, 0x10 };             // 0x0047C225: FormKeyDown VK_MENU
+    static const BYTE exp_altkey[]  = { 0x75, 0x10 };             // 0x00516A6D: FormKeyDown VK_MENU
     static const BYTE rep_altkey[]  = { 0xEB, 0x10 };
 
-    static const BYTE exp_nocd[]    = { 0x72, 0x3F };             // 0x0047E28B: Bypass CD-2 check
-    static const BYTE rep_nocd[]    = { 0xEB, 0x3F };
+    static const BYTE exp_nocd[]    = { 0x72, 0x4B };             // 0x00518AE3: Bypass CD-2 check
+    static const BYTE rep_nocd[]    = { 0xEB, 0x4B };
 
-    static const BYTE exp_cfgfont[] = { 0xC6, 0x43, 0x03, 0x01 }; // 0x0047E2DA: Disable bitmap font
+    static const BYTE exp_cfgfont[] = { 0xC6, 0x43, 0x03, 0x01 }; // 0x00518B3E: Disable bitmap font
     static const BYTE rep_cfgfont[] = { 0xC6, 0x43, 0x03, 0x00 };
 
-    static const BYTE exp_gdi_lg[]  = { 0x74, 0x37 };             // 0x0051D038: Force GDI large
+    static const BYTE exp_gdi_lg[]  = { 0x74, 0x37 };             // 0x00502BA4: Force GDI large
     static const BYTE rep_gdi_lg[]  = { 0xEB, 0x37 };
 
-    static const BYTE exp_gdi_sm[]  = { 0x74, 0x37 };             // 0x0051D1A0: Force GDI small
+    static const BYTE exp_gdi_sm[]  = { 0x74, 0x37 };             // 0x00502D0C: Force GDI small
     static const BYTE rep_gdi_sm[]  = { 0xEB, 0x37 };
 
-    static const BYTE exp_optch[]   = { 0xE8, 0xB9, 0xEE, 0xFF, 0xFF }; // 0x0051FC22: call 0x0051EAE0
+    static const BYTE exp_optch[]   = { 0xE8, 0xB9, 0xEE, 0xFF, 0xFF }; // 0x0050578E: call 0x0050464C
     BYTE rep_optch[5] = { 0xE8, 0, 0, 0, 0 };
-    DWORD relOptCh = reinterpret_cast<DWORD>(&Trampoline_OptionMenuChoice) - (0x0051FC22 + 5);
+    DWORD relOptCh = reinterpret_cast<DWORD>(&Trampoline_OptionMenuChoice) - (0x0050578E + 5);
     memcpy(rep_optch + 1, &relOptCh, 4);
 
-    static const BYTE exp_optloop[] = { 0xE8, 0x5C, 0xF0, 0xFF, 0xFF }; // 0x00520BB3: call 0x0051FC14
+    static const BYTE exp_optloop[] = { 0xE8, 0x42, 0xF0, 0xFF, 0xFF }; // 0x00506739: call 0x00505780
     BYTE rep_optloop[5] = { 0xE8, 0, 0, 0, 0 };
-    DWORD relOptLoop = reinterpret_cast<DWORD>(&Trampoline_LoopOptionMenu) - (0x00520BB3 + 5);
+    DWORD relOptLoop = reinterpret_cast<DWORD>(&Trampoline_LoopOptionMenu) - (0x00506739 + 5);
     memcpy(rep_optloop + 1, &relOptLoop, 4);
 
-    static const BYTE exp_loadopt[] = { 0xE8, 0x2F, 0xE5, 0xFF, 0xFF }; // 0x0052043C: call 0x0051E970 (LoadOption)
+    static const BYTE exp_loadopt[] = { 0xE8, 0x2F, 0xE5, 0xFF, 0xFF }; // 0x00505FA8: call 0x005044DC (LoadOption)
     BYTE rep_loadopt[5] = { 0xE8, 0, 0, 0, 0 };
-    DWORD relLoadOpt = reinterpret_cast<DWORD>(&Trampoline_SafeLoadOption) - (0x0052043C + 5);
+    DWORD relLoadOpt = reinterpret_cast<DWORD>(&Trampoline_SafeLoadOption) - (0x00505FA8 + 5);
     memcpy(rep_loadopt + 1, &relLoadOpt, 4);
 
-    // Center-align all TMenu items (0x0051D58B: call 0x0051D00C)
+    // Hide the engine's pointer sprite in keyboard mode (sprite blitters' prologues)
+    static const BYTE exp_sprite[]   = { 0x55, 0x8B, 0xEC, 0x83, 0xC4, 0xE8 }; // 0x0050B7A4
+    BYTE rep_sprite[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
+    DWORD relSprite = reinterpret_cast<DWORD>(&Trampoline_DrawSprite) - (0x0050B7A4 + 5);
+    memcpy(rep_sprite + 1, &relSprite, 4);
+
+    static const BYTE exp_spriteex[] = { 0x55, 0x8B, 0xEC, 0x83, 0xC4, 0xE4 }; // 0x0050B358
+    BYTE rep_spriteex[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
+    DWORD relSpriteEx = reinterpret_cast<DWORD>(&Trampoline_DrawSpriteEx) - (0x0050B358 + 5);
+    memcpy(rep_spriteex + 1, &relSpriteEx, 4);
+
+    // Mark the status/inventory modal loop so ESC can close it
+    static const BYTE exp_menuloop[] = { 0xE8, 0x1A, 0x8C, 0x09, 0x00 }; // 0x0047075D: call 0x0050937C
+    BYTE rep_menuloop[5] = { 0xE8, 0, 0, 0, 0 };
+    DWORD relMenuLoop = reinterpret_cast<DWORD>(&Trampoline_MenuLoopCursor) - (0x0047075D + 5);
+    memcpy(rep_menuloop + 1, &relMenuLoop, 4);
+
+    // Click anywhere on a character's sprite, not only the tile under its feet
+    static const BYTE exp_pick[] = { 0xE8, 0x41, 0x29, 0xFD, 0xFF }; // 0x004AC47E: call 0x0047EDC4
+    BYTE rep_pick[5] = { 0xE8, 0, 0, 0, 0 };
+    DWORD relPick = reinterpret_cast<DWORD>(&Trampoline_FieldPickTile) - (0x004AC47E + 5);
+    memcpy(rep_pick + 1, &relPick, 4);
+
+    // Record character sprites drawn by the field render loop (0x004804C0 call sites)
+    static const DWORD drawCharSites[] = { 0x0048D8E2, 0x0048DA34, 0x0048E233, 0x0048E385, 0x0048E46F };
+    BYTE exp_drawch[5][5], rep_drawch[5][5];
+    for (int i = 0; i < 5; ++i) {
+        DWORD a = drawCharSites[i];
+        DWORD relOrig = 0x004804C0 - (a + 5);
+        DWORD relNew  = reinterpret_cast<DWORD>(&Trampoline_DrawCharacter) - (a + 5);
+        exp_drawch[i][0] = rep_drawch[i][0] = 0xE8;
+        memcpy(exp_drawch[i] + 1, &relOrig, 4);
+        memcpy(rep_drawch[i] + 1, &relNew, 4);
+    }
+
+    static const BYTE exp_snap[] = { 0xE8, 0xDB, 0x08, 0xFD, 0xFF }; // 0x004AC618: call 0x0047CEF8
+    BYTE rep_snap[5] = { 0xE8, 0, 0, 0, 0 };
+    DWORD relSnap = reinterpret_cast<DWORD>(&Trampoline_ClickSnapGate) - (0x004AC618 + 5);
+    memcpy(rep_snap + 1, &relSnap, 4);
+
+    static const BYTE exp_bump[] = { 0xE8, 0x3A, 0xF7, 0xFC, 0xFF }; // 0x004ADA05: call 0x0047D144
+    BYTE rep_bump[5] = { 0xE8, 0, 0, 0, 0 };
+    DWORD relBump = reinterpret_cast<DWORD>(&Trampoline_StepBumpGate) - (0x004ADA05 + 5);
+    memcpy(rep_bump + 1, &relBump, 4);
+
+    // Center-align all TMenu items (0x005030F7: call 0x00502B78)
     static const BYTE exp_menuc[] = { 0xE8, 0x7C, 0xFA, 0xFF, 0xFF };
     BYTE rep_menuc[5] = { 0xE8, 0, 0, 0, 0 };
-    DWORD relMenuC = reinterpret_cast<DWORD>(&Trampoline_MenuDrawCentered) - (0x0051D58B + 5);
+    DWORD relMenuC = reinterpret_cast<DWORD>(&Trampoline_MenuDrawCentered) - (0x005030F7 + 5);
     memcpy(rep_menuc + 1, &relMenuC, 4);
 
     const BytePatch patches[] = {
-        { "Compat_SkipMciCheckOpen", 0x004663CF, sizeof(exp_mciopen), exp_mciopen, rep_mciopen },
-        { "NoCD_DisableDriveScan",   0x004788EC, sizeof(exp_findcd),  exp_findcd,  rep_findcd  },
-        { "NoCD_HookLocalPlayBGM",   0x00478A70, sizeof(exp_playbgm), exp_playbgm, rep_playbgm },
-        { "Compat_SkipIndeoAVI",     0x00478CEC, sizeof(exp_avi),     exp_avi,     rep_avi     },
-        { "NoCD_SkipMciNotify",      0x00478E6C, sizeof(exp_notify),  exp_notify,  rep_notify  },
-        { "Compat_NoDeactTerminate", 0x0047C1FE, sizeof(exp_deact),   exp_deact,   rep_deact   },
-        { "Compat_NoAltKeyAbort",    0x0047C225, sizeof(exp_altkey),  exp_altkey,  rep_altkey  },
-        { "NoCD_BypassCD2Check",     0x0047E28B, sizeof(exp_nocd),    exp_nocd,    rep_nocd    },
-        { "Font_DisableBitmapCfg",   0x0047E2DA, sizeof(exp_cfgfont), exp_cfgfont, rep_cfgfont },
-        { "Font_ForceGDI_Large",     0x0051D038, sizeof(exp_gdi_lg),  exp_gdi_lg,  rep_gdi_lg  },
-        { "Font_ForceGDI_Small",     0x0051D1A0, sizeof(exp_gdi_sm),  exp_gdi_sm,  rep_gdi_sm  },
-        { "UX_MenuCenterItems",      0x0051D58B, sizeof(exp_menuc),   exp_menuc,   rep_menuc   },
-        { "UX_OptionMenuCapture",    0x0051FC22, sizeof(exp_optch),   exp_optch,   rep_optch   },
-        { "Compat_SafeLoadOption",   0x0052043C, sizeof(exp_loadopt), exp_loadopt, rep_loadopt },
-        { "UX_OptionMenuStayLoop",   0x00520BB3, sizeof(exp_optloop), exp_optloop, rep_optloop },
+        { "Compat_SkipMciCheckOpen", 0x00452107, sizeof(exp_mciopen), exp_mciopen, rep_mciopen },
+        { "NoCD_BgmOptionPause",     0x004527B0, sizeof(exp_mpause),  exp_mpause,  rep_mpause  },
+        { "NoCD_BgmOptionResume",    0x00452890, sizeof(exp_mresume), exp_mresume, rep_mresume },
+        { "NoCD_DisableDriveScan",   0x00513124, sizeof(exp_findcd),  exp_findcd,  rep_findcd  },
+        { "NoCD_HookLocalPlayBGM",   0x00513214, sizeof(exp_playbgm), exp_playbgm, rep_playbgm },
+        { "Compat_SkipIndeoAVI",     0x00513528, sizeof(exp_avi),     exp_avi,     rep_avi     },
+        { "NoCD_SkipMciNotify",      0x0051368C, sizeof(exp_notify),  exp_notify,  rep_notify  },
+        { "Compat_NoDeactTerminate", 0x00516A52, sizeof(exp_deact),   exp_deact,   rep_deact   },
+        { "Compat_NoAltKeyAbort",    0x00516A6D, sizeof(exp_altkey),  exp_altkey,  rep_altkey  },
+        { "NoCD_BypassCD2Check",     0x00518AE3, sizeof(exp_nocd),    exp_nocd,    rep_nocd    },
+        { "Font_DisableBitmapCfg",   0x00518B3E, sizeof(exp_cfgfont), exp_cfgfont, rep_cfgfont },
+        { "Font_ForceGDI_Large",     0x00502BA4, sizeof(exp_gdi_lg),  exp_gdi_lg,  rep_gdi_lg  },
+        { "Font_ForceGDI_Small",     0x00502D0C, sizeof(exp_gdi_sm),  exp_gdi_sm,  rep_gdi_sm  },
+        { "UX_MenuCenterItems",      0x005030F7, sizeof(exp_menuc),   exp_menuc,   rep_menuc   },
+        { "UX_OptionMenuCapture",    0x0050578E, sizeof(exp_optch),   exp_optch,   rep_optch   },
+        { "Compat_SafeLoadOption",   0x00505FA8, sizeof(exp_loadopt), exp_loadopt, rep_loadopt },
+        { "UX_OptionMenuStayLoop",   0x00506739, sizeof(exp_optloop), exp_optloop, rep_optloop },
+        { "UX_HidePointerSprite",    0x0050B7A4, sizeof(exp_sprite),   exp_sprite,   rep_sprite   },
+        { "UX_HidePointerSpriteEx",  0x0050B358, sizeof(exp_spriteex), exp_spriteex, rep_spriteex },
+        { "UX_EscClosesStatus",      0x0047075D, sizeof(exp_menuloop), exp_menuloop, rep_menuloop },
+        { "UX_ClickCharacterBody",   0x004AC47E, sizeof(exp_pick),     exp_pick,     rep_pick     },
+        { "UX_ClickNoSnapOnMiss",    0x004AC618, sizeof(exp_snap),     exp_snap,     rep_snap     },
+        { "UX_ClickNoBumpOnMiss",    0x004ADA05, sizeof(exp_bump),     exp_bump,     rep_bump     },
+        { "UX_TrackCharSprite1",     0x0048D8E2, 5, exp_drawch[0], rep_drawch[0] },
+        { "UX_TrackCharSprite2",     0x0048DA34, 5, exp_drawch[1], rep_drawch[1] },
+        { "UX_TrackCharSprite3",     0x0048E233, 5, exp_drawch[2], rep_drawch[2] },
+        { "UX_TrackCharSprite4",     0x0048E385, 5, exp_drawch[3], rep_drawch[3] },
+        { "UX_TrackCharSprite5",     0x0048E46F, 5, exp_drawch[4], rep_drawch[4] },
     };
 
     for (const auto& p : patches) {
@@ -942,6 +1633,15 @@ static void InitGloriaHook() {
 
     g_mainThreadId = GetCurrentThreadId();
     OpenLog();
+    // The engine opens data\*, savedata/* and *.sm with relative paths and never creates
+    // savedata\ itself: launching from a shortcut with another "Start in" folder, or with
+    // savedata\ missing, breaks loading/saving. Pin the working directory to the exe folder.
+    if (g_exeDir[0]) {
+        SetCurrentDirectoryW(g_exeDir);
+        wchar_t saveDir[MAX_PATH] = {};
+        swprintf_s(saveDir, L"%s\\savedata", g_exeDir);
+        CreateDirectoryW(saveDir, nullptr);
+    }
     LogMsg("gloria_hook loaded into hergloria.exe");
     LoadCustomFont();
     LoadUiDictionary();
@@ -953,19 +1653,20 @@ static void InitGloriaHook() {
 
     struct IatSlot { const char* name; DWORD va; void* hook; };
     const IatSlot hooks[] = {
-        { "gdi32!CreateFontIndirectA",   0x0064449C, reinterpret_cast<void*>(&Hook_CreateFontIndirectA)   },
-        { "gdi32!ExtTextOutA",           0x00644474, reinterpret_cast<void*>(&Hook_ExtTextOutA)           },
-        { "gdi32!GetTextExtentPoint32A", 0x0064442C, reinterpret_cast<void*>(&Hook_GetTextExtentPoint32A) },
-        { "gdi32!GetTextExtentPointA",   0x00644428, reinterpret_cast<void*>(&Hook_GetTextExtentPointA)   },
-        { "user32!DrawTextA",            0x006446FC, reinterpret_cast<void*>(&Hook_DrawTextA)             },
+        { "gdi32!CreateFontIndirectA",   0x00644498, reinterpret_cast<void*>(&Hook_CreateFontIndirectA)   },
+        { "gdi32!ExtTextOutA",           0x00644470, reinterpret_cast<void*>(&Hook_ExtTextOutA)           },
+        { "gdi32!GetTextExtentPoint32A", 0x00644428, reinterpret_cast<void*>(&Hook_GetTextExtentPoint32A) },
+        { "gdi32!GetTextExtentPointA",   0x00644424, reinterpret_cast<void*>(&Hook_GetTextExtentPointA)   },
+        { "user32!DrawTextA",            0x006446F8, reinterpret_cast<void*>(&Hook_DrawTextA)             },
         { "user32!MessageBoxA#1",        0x00644224, reinterpret_cast<void*>(&Hook_MessageBoxA)           },
-        { "user32!MessageBoxA#2",        0x006445A4, reinterpret_cast<void*>(&Hook_MessageBoxA)           },
-        { "user32!GetCursorPos",         0x006446A8, reinterpret_cast<void*>(&Hook_GetCursorPos)          },
-        { "user32!SetCursorPos",         0x00644544, reinterpret_cast<void*>(&Hook_SetCursorPos)          },
-        { "user32!PeekMessageA",         0x00644594, reinterpret_cast<void*>(&Hook_PeekMessageA)          },
+        { "user32!MessageBoxA#2",        0x006445A0, reinterpret_cast<void*>(&Hook_MessageBoxA)           },
+        { "user32!GetCursorPos",         0x006446A4, reinterpret_cast<void*>(&Hook_GetCursorPos)          },
+        { "user32!SetCursorPos",         0x00644540, reinterpret_cast<void*>(&Hook_SetCursorPos)          },
+        { "user32!PeekMessageA",         0x00644590, reinterpret_cast<void*>(&Hook_PeekMessageA)          },
+        { "user32!GetAsyncKeyState",     0x006446C0, reinterpret_cast<void*>(&Hook_GetAsyncKeyState)      },
         { "kernel32!Sleep",              0x006442A4, reinterpret_cast<void*>(&Hook_Sleep)                 },
-        { "winmm!sndPlaySoundA",         0x00644800, reinterpret_cast<void*>(&Hook_sndPlaySoundA)         },
-        { "winmm!mciSendCommandA",       0x00644804, reinterpret_cast<void*>(&Hook_mciSendCommandA)       },
+        { "winmm!sndPlaySoundA",         0x006447EC, reinterpret_cast<void*>(&Hook_sndPlaySoundA)         },
+        { "winmm!mciSendCommandA",       0x006447F0, reinterpret_cast<void*>(&Hook_mciSendCommandA)       },
     };
     for (const auto& h : hooks) {
         bool ok = PatchIATSlot(h.va, h.hook);
@@ -975,17 +1676,44 @@ static void InitGloriaHook() {
     // Hook SMSound.dll!mmioOpenA (IAT RVA 0x0004365C) so Korean CP949 WAV filenames work on any OS locale
     HMODULE hSm = GetModuleHandleA("SMSound.dll");
     if (hSm) {
+        // Only patch when the slot really holds winmm!mmioOpenA (guards against other SMSound.dll builds)
         DWORD smIatVa = reinterpret_cast<DWORD>(hSm) + 0x0004365C;
-        bool okSm = PatchIATSlot(smIatVa, reinterpret_cast<void*>(&Hook_mmioOpenA));
-        LogMsg("[%s] SMSound.dll!mmioOpenA IAT slot 0x%08lX", okSm ? "OK" : "ERR", smIatVa);
+        HMODULE hWinmm = GetModuleHandleA("winmm.dll");
+        FARPROC realMmio = hWinmm ? GetProcAddress(hWinmm, "mmioOpenA") : nullptr;
+        MEMORY_BASIC_INFORMATION mbi = {};
+        bool readable = VirtualQuery(reinterpret_cast<LPCVOID>(smIatVa), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+                        mbi.State == MEM_COMMIT && mbi.AllocationBase == hSm;
+        // Known build: SMSound.dll is 304,640 bytes (manifest/inputs.json). Compatibility shims may
+        // redirect the slot, so accept either the exact winmm pointer or the verified file size.
+        bool knownBuild = false;
+        wchar_t smPath[MAX_PATH] = {};
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (GetModuleFileNameW(hSm, smPath, MAX_PATH) &&
+            GetFileAttributesExW(smPath, GetFileExInfoStandard, &fad)) {
+            knownBuild = (fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 304640);
+        }
+        if (readable && ((realMmio && *reinterpret_cast<FARPROC*>(smIatVa) == realMmio) || knownBuild)) {
+            bool okSm = PatchIATSlot(smIatVa, reinterpret_cast<void*>(&Hook_mmioOpenA));
+            LogMsg("[%s] SMSound.dll!mmioOpenA IAT slot 0x%08lX", okSm ? "OK" : "ERR", smIatVa);
+        } else {
+            LogMsg("[SKIP] SMSound.dll IAT slot 0x%08lX does not hold mmioOpenA (unsupported SMSound.dll?)", smIatVa);
+        }
+    } else {
+        LogMsg("[SKIP] SMSound.dll not loaded at init; Korean voice filenames rely on fix_wav_filenames.ps1");
     }
 }
 
-BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
         InitGloriaHook();
     } else if (fdwReason == DLL_PROCESS_DETACH) {
+        if (lpReserved != nullptr) {
+            // Process is terminating: other threads are gone and the OS reclaims MCI/font resources.
+            // Calling into MCI here (under the loader lock) can deadlock and leave a zombie process.
+            if (g_log) { fclose(g_log); g_log = nullptr; }
+            return TRUE;
+        }
         if (g_currentBgmTrack > 0) {
             mciSendStringW(L"close gloria_bgm", nullptr, 0, nullptr);
         }

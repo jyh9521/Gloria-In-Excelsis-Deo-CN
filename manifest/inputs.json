@@ -47,6 +47,12 @@
       "sha256": "13fb74e21ac31ce7cd16f56ba3843eb448778b723672f4f1baf0b4bfaf7f43c8"
     },
     {
+      "role": "patched_exe",
+      "path": "patch\\hergloria.exe",
+      "bytes": 1430528,
+      "sha256": "f53cd71ac0a49e28767a681e74fd6fc983fdf5bc97e44d30721dee3fc19e69ed"
+    },
+    {
       "role": "installed_smsound",
       "path": "SMSound.dll",
       "bytes": 304640,

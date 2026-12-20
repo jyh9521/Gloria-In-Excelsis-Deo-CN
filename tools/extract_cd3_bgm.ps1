@@ -64,7 +64,8 @@ try {
                 $take = [Math]::Min($rem, $batchSecs)
                 $need = $take * $secSize
                 $got = $mdfStream.Read($rawBuf, 0, $need)
-                if ($got -lt $need) { break }
+                # A short read would leave a WAV whose header promises more data than it holds
+                if ($got -lt $need) { throw ("{0} is truncated (track {1:D2})" -f $MdfPath, $point) }
                 if ($secSize -eq 2352) {
                     $fsOut.Write($rawBuf, 0, $need)
                 } else {
